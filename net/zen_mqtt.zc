@@ -1,0 +1,849 @@
+// ZenMQTT: Freestanding OASIS MQTT v3.1.1 Client in Zen-C
+// Runs directly atop net/zen_tcp.zc and net/net_utils.zc (DNS) with zero heap
+// allocation and static scratch buffers (~1.6 KB RAM).
+// Supports: CONNECT/CONNACK (optional user/pass), PUBLISH (QoS 0 & QoS 1 + PUBACK),
+//           SUBSCRIBE/SUBACK, UNSUBSCRIBE/UNSUBACK, Keep-Alive PINGREQ/PINGRESP,
+//           DISCONNECT, and '+' / '#' wildcard topic filter matching.
+
+import "rtos.h" as rtos;
+
+// ZenTCP & DNS hooks
+extern fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
+extern fn zen_tcp_connect(dst_ip: u32, dst_port: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_send(slot: i32, data: u8*, len: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_close(slot: i32);
+extern fn zen_tcp_slot_state(slot: i32) -> u32;
+
+// Packet type constants (unique MQTT_ prefix across Zen-C translation units)
+def MQTT_PKT_CONNECT: u8      = 1;
+def MQTT_PKT_CONNACK: u8      = 2;
+def MQTT_PKT_PUBLISH: u8      = 3;
+def MQTT_PKT_PUBACK: u8       = 4;
+def MQTT_PKT_SUBSCRIBE: u8    = 8;
+def MQTT_PKT_SUBACK: u8       = 9;
+def MQTT_PKT_UNSUBSCRIBE: u8  = 10;
+def MQTT_PKT_UNSUBACK: u8     = 11;
+def MQTT_PKT_PINGREQ: u8      = 12;
+def MQTT_PKT_PINGRESP: u8     = 13;
+def MQTT_PKT_DISCONNECT: u8   = 14;
+
+def MQTT_TCP_CLOSED: u32      = 0;
+def MQTT_BUF_CAP: usize       = 640;
+def MQTT_TOPIC_CAP: usize     = 128;
+
+// Static client state (zero heap, minimal task stack footprint)
+let g_mqtt_sock: i32          = -1;
+let g_mqtt_connected: bool    = false;
+let g_mqtt_port: u16          = 1883;
+let g_mqtt_keepalive: u16     = 60;
+let g_mqtt_next_pkt_id: u16   = 1;
+let g_mqtt_last_tx_ms: u32    = 0;
+let g_mqtt_last_rx_ms: u32    = 0;
+let g_mqtt_tx_cnt: u32        = 0;
+let g_mqtt_rx_cnt: u32        = 0;
+let g_mqtt_cb: void*          = NULL;
+
+let g_mqtt_broker: char[64];
+let g_mqtt_client_id: char[48];
+let g_mqtt_tx_buf: u8[640];
+let g_mqtt_rx_buf: u8[640];
+let g_mqtt_topic_buf: char[128];
+
+fn mqtt_strlen(s: char*) -> usize {
+    if s == (char*)0 {
+        return 0;
+    }
+    let n: usize = 0;
+    while s[n] != '\0' {
+        n = n + 1;
+    }
+    return n;
+}
+
+fn mqtt_copy_str(dst: char*, cap: usize, src: char*) {
+    if dst == (char*)0 || cap == 0 {
+        return;
+    }
+    let i: usize = 0;
+    if src != (char*)0 {
+        while src[i] != '\0' && i + 1 < cap {
+            dst[i] = src[i];
+            i = i + 1;
+        }
+    }
+    dst[i] = '\0';
+}
+
+fn mqtt_wr_be16(p: u8*, v: u16) {
+    p[0] = (u8)(v >> 8);
+    p[1] = (u8)(v & 0xFF);
+}
+
+fn mqtt_rd_be16(p: u8*) -> u16 {
+    return ((u16)p[0] << 8) | (u16)p[1];
+}
+
+fn mqtt_wr_utf8(dst: u8*, pos: usize, cap: usize, s: char*, slen: usize) -> usize {
+    if pos + 2 + slen > cap {
+        return 0;
+    }
+    mqtt_wr_be16(&dst[pos], (u16)slen);
+    let i: usize = 0;
+    while i < slen {
+        dst[pos + 2 + i] = (u8)s[i];
+        i = i + 1;
+    }
+    return pos + 2 + slen;
+}
+
+fn mqtt_alloc_pkt_id() -> u16 {
+    let id: u16 = g_mqtt_next_pkt_id;
+    g_mqtt_next_pkt_id = (u16)(g_mqtt_next_pkt_id + 1);
+    if g_mqtt_next_pkt_id == 0 {
+        g_mqtt_next_pkt_id = (u16)1;
+    }
+    return id;
+}
+
+// ===========================================================================
+// Low-Level MQTT v3.1.1 Codec & Topic Wildcard Matcher
+// ===========================================================================
+
+@used
+fn zen_mqtt_encode_len(rem_len: u32, out: u8*) -> usize {
+    if out == (u8*)0 || rem_len > 268435455 {
+        return 0;
+    }
+    let v: u32 = rem_len;
+    let n: usize = 0;
+    while true {
+        let enc: u8 = (u8)(v & 0x7F);
+        v = v >> 7;
+        if v > 0 {
+            enc = enc | (u8)0x80;
+        }
+        out[n] = enc;
+        n = n + 1;
+        if v == 0 || n >= 4 {
+            break;
+        }
+    }
+    return n;
+}
+
+@used
+fn zen_mqtt_decode_len(buf: u8*, cap: usize, out_len: u32*) -> i32 {
+    if buf == (u8*)0 || out_len == (u32*)0 {
+        return -1;
+    }
+    let mult: u32 = 1;
+    let val: u32 = 0;
+    let i: usize = 0;
+    while i < cap && i < 4 {
+        let b: u8 = buf[i];
+        val = val + (u32)(b & 0x7F) * mult;
+        i = i + 1;
+        if (b & 0x80) == 0 {
+            *out_len = val;
+            return (i32)i;
+        }
+        if i == 4 {
+            return -1; // Malformed (>4 bytes)
+        }
+        mult = mult * 128;
+    }
+    return 0; // Need more bytes
+}
+
+@used
+fn zen_mqtt_topic_match(filter: char*, topic: char*) -> bool {
+    if filter == (char*)0 || topic == (char*)0 {
+        return false;
+    }
+    if filter[0] == '\0' || topic[0] == '\0' {
+        return false;
+    }
+    // MQTT 3.1.1 §4.7.2: '$'-prefixed topics must not match leading '#' or '+'
+    if topic[0] == '$' && (filter[0] == '#' || filter[0] == '+') {
+        return false;
+    }
+
+    let fi: usize = 0;
+    let ti: usize = 0;
+    while filter[fi] != '\0' {
+        if filter[fi] == '#' {
+            // '#' must be the last character in filter
+            return filter[fi + 1] == '\0';
+        }
+        if filter[fi] == '+' {
+            // Match exactly one topic level (until '/' or end of topic)
+            while topic[ti] != '\0' && topic[ti] != '/' {
+                ti = ti + 1;
+            }
+            fi = fi + 1;
+            // Handle trailing "/#" after '+' when topic ended right here
+            if filter[fi] == '/' && filter[fi + 1] == '#' && filter[fi + 2] == '\0' && topic[ti] == '\0' {
+                return true;
+            }
+            if filter[fi] == '/' {
+                if topic[ti] != '/' {
+                    return false;
+                }
+                fi = fi + 1;
+                ti = ti + 1;
+            } else if filter[fi] == '\0' {
+                return topic[ti] == '\0';
+            } else {
+                return false;
+            }
+        } else {
+            // Literal character comparison, with "a/b/#" matching parent "a/b"
+            if filter[fi] == '/' && filter[fi + 1] == '#' && filter[fi + 2] == '\0' && topic[ti] == '\0' {
+                return true;
+            }
+            if topic[ti] == '\0' || filter[fi] != topic[ti] {
+                return false;
+            }
+            fi = fi + 1;
+            ti = ti + 1;
+        }
+    }
+    return topic[ti] == '\0';
+}
+
+@used
+fn zen_mqtt_build_connect(buf: u8*, cap: usize,
+                          client_id: char*, user: char*, pass: char*,
+                          keepalive_sec: u16) -> usize {
+    if buf == (u8*)0 {
+        return 0;
+    }
+    let cid: char* = client_id;
+    if cid == (char*)0 || cid[0] == '\0' {
+        cid = "zenrtos-c6";
+    }
+    let cid_len: usize = mqtt_strlen(cid);
+    let user_len: usize = mqtt_strlen(user);
+    let pass_len: usize = mqtt_strlen(pass);
+
+    let flags: u8 = 0x02; // Clean Session = 1
+    let rem_len: u32 = 10 + 2 + (u32)cid_len;
+    if user_len > 0 {
+        flags = flags | (u8)0x80;
+        rem_len = rem_len + 2 + (u32)user_len;
+        if pass_len > 0 {
+            flags = flags | (u8)0x40;
+            rem_len = rem_len + 2 + (u32)pass_len;
+        }
+    }
+
+    let rl_buf: u8[4];
+    let rl_n: usize = zen_mqtt_encode_len(rem_len, &rl_buf[0]);
+    if rl_n == 0 || 1 + rl_n + (usize)rem_len > cap {
+        return 0;
+    }
+
+    let pos: usize = 0;
+    buf[pos] = (u8)(MQTT_PKT_CONNECT << 4);
+    pos = pos + 1;
+    let i: usize = 0;
+    while i < rl_n {
+        buf[pos] = rl_buf[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+
+    // Variable header: Protocol Name "MQTT", Level 4, Connect Flags, Keep Alive
+    buf[pos + 0] = (u8)0x00;
+    buf[pos + 1] = (u8)0x04;
+    buf[pos + 2] = (u8)'M';
+    buf[pos + 3] = (u8)'Q';
+    buf[pos + 4] = (u8)'T';
+    buf[pos + 5] = (u8)'T';
+    buf[pos + 6] = (u8)0x04;
+    buf[pos + 7] = flags;
+    mqtt_wr_be16(&buf[pos + 8], keepalive_sec);
+    pos = pos + 10;
+
+    // Payload: Client ID, optional Username, optional Password
+    pos = mqtt_wr_utf8(buf, pos, cap, cid, cid_len);
+    if pos == 0 { return 0; }
+    if user_len > 0 {
+        pos = mqtt_wr_utf8(buf, pos, cap, user, user_len);
+        if pos == 0 { return 0; }
+        if pass_len > 0 {
+            pos = mqtt_wr_utf8(buf, pos, cap, pass, pass_len);
+            if pos == 0 { return 0; }
+        }
+    }
+    return pos;
+}
+
+@used
+fn zen_mqtt_build_publish(buf: u8*, cap: usize,
+                          topic: char*, payload: u8*, plen: u16,
+                          qos: u8, retain: bool, pkt_id: u16) -> usize {
+    if buf == (u8*)0 || topic == (char*)0 || topic[0] == '\0' || qos > 1 {
+        return 0;
+    }
+    let tlen: usize = mqtt_strlen(topic);
+    let rem_len: u32 = 2 + (u32)tlen + (u32)plen;
+    if qos > 0 {
+        rem_len = rem_len + 2;
+    }
+
+    let rl_buf: u8[4];
+    let rl_n: usize = zen_mqtt_encode_len(rem_len, &rl_buf[0]);
+    if rl_n == 0 || 1 + rl_n + (usize)rem_len > cap {
+        return 0;
+    }
+
+    let hdr: u8 = (u8)(MQTT_PKT_PUBLISH << 4) | (u8)((qos & 0x03) << 1);
+    if retain {
+        hdr = hdr | (u8)0x01;
+    }
+
+    let pos: usize = 0;
+    buf[pos] = hdr;
+    pos = pos + 1;
+    let i: usize = 0;
+    while i < rl_n {
+        buf[pos] = rl_buf[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+
+    pos = mqtt_wr_utf8(buf, pos, cap, topic, tlen);
+    if pos == 0 { return 0; }
+    if qos > 0 {
+        mqtt_wr_be16(&buf[pos], pkt_id);
+        pos = pos + 2;
+    }
+    if plen > 0 && payload != (u8*)0 {
+        i = 0;
+        while i < (usize)plen {
+            buf[pos + i] = payload[i];
+            i = i + 1;
+        }
+        pos = pos + (usize)plen;
+    }
+    return pos;
+}
+
+@used
+fn zen_mqtt_build_subscribe(buf: u8*, cap: usize,
+                            pkt_id: u16, topic: char*, qos: u8) -> usize {
+    if buf == (u8*)0 || topic == (char*)0 || topic[0] == '\0' || qos > 1 {
+        return 0;
+    }
+    let tlen: usize = mqtt_strlen(topic);
+    let rem_len: u32 = 2 + 2 + (u32)tlen + 1;
+
+    let rl_buf: u8[4];
+    let rl_n: usize = zen_mqtt_encode_len(rem_len, &rl_buf[0]);
+    if rl_n == 0 || 1 + rl_n + (usize)rem_len > cap {
+        return 0;
+    }
+
+    let pos: usize = 0;
+    buf[pos] = (u8)((MQTT_PKT_SUBSCRIBE << 4) | 0x02); // Fixed header flags MUST be 0x02
+    pos = pos + 1;
+    let i: usize = 0;
+    while i < rl_n {
+        buf[pos] = rl_buf[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    mqtt_wr_be16(&buf[pos], pkt_id);
+    pos = pos + 2;
+    pos = mqtt_wr_utf8(buf, pos, cap, topic, tlen);
+    if pos == 0 { return 0; }
+    buf[pos] = qos;
+    return pos + 1;
+}
+
+@used
+fn zen_mqtt_build_unsubscribe(buf: u8*, cap: usize,
+                              pkt_id: u16, topic: char*) -> usize {
+    if buf == (u8*)0 || topic == (char*)0 || topic[0] == '\0' {
+        return 0;
+    }
+    let tlen: usize = mqtt_strlen(topic);
+    let rem_len: u32 = 2 + 2 + (u32)tlen;
+
+    let rl_buf: u8[4];
+    let rl_n: usize = zen_mqtt_encode_len(rem_len, &rl_buf[0]);
+    if rl_n == 0 || 1 + rl_n + (usize)rem_len > cap {
+        return 0;
+    }
+
+    let pos: usize = 0;
+    buf[pos] = (u8)((MQTT_PKT_UNSUBSCRIBE << 4) | 0x02); // Fixed header flags MUST be 0x02
+    pos = pos + 1;
+    let i: usize = 0;
+    while i < rl_n {
+        buf[pos] = rl_buf[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    mqtt_wr_be16(&buf[pos], pkt_id);
+    pos = pos + 2;
+    return mqtt_wr_utf8(buf, pos, cap, topic, tlen);
+}
+
+// ===========================================================================
+// Internal Transport & Packet Framing Helpers
+// ===========================================================================
+
+fn mqtt_drop_session() {
+    if g_mqtt_sock >= 0 {
+        zen_tcp_close(g_mqtt_sock);
+        g_mqtt_sock = -1;
+    }
+    g_mqtt_connected = false;
+}
+
+fn mqtt_send_raw(data: u8*, len: usize, timeout_ms: u32) -> i32 {
+    if g_mqtt_sock < 0 || len == 0 {
+        return -1;
+    }
+    let n: i32 = zen_tcp_send(g_mqtt_sock, data, (u16)len, timeout_ms);
+    if n < 0 {
+        mqtt_drop_session();
+        return -1;
+    }
+    g_mqtt_last_tx_ms = rtos::rtos_get_tick();
+    g_mqtt_tx_cnt = g_mqtt_tx_cnt + 1;
+    return n;
+}
+
+// Read exact byte count from TCP stream before deadline.
+// Returns 1 on success, 0 on timeout (only valid when reading byte 0), -1 on EOF/error.
+fn mqtt_read_exact(dst: u8*, need: usize, timeout_ms: u32, allow_idle_timeout: bool) -> i32 {
+    let got: usize = 0;
+    let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
+    while got < need {
+        let now: u32 = rtos::rtos_get_tick();
+        let rem: u32 = 0;
+        if (i32)(deadline - now) > 0 {
+            rem = deadline - now;
+        } else if got > 0 || !allow_idle_timeout {
+            return -1;
+        }
+        let n: i32 = zen_tcp_recv(g_mqtt_sock, &dst[got], (u16)(need - got), rem);
+        if n == 0 {
+            mqtt_drop_session();
+            return -1; // Clean EOF from broker
+        }
+        if n < 0 {
+            if zen_tcp_slot_state(g_mqtt_sock) == MQTT_TCP_CLOSED {
+                mqtt_drop_session();
+                return -1;
+            }
+            if got == 0 && allow_idle_timeout {
+                return 0; // Normal idle timeout
+            }
+            return -1;
+        }
+        got = got + (usize)n;
+    }
+    return 1;
+}
+
+// Read one complete MQTT control packet into g_mqtt_rx_buf.
+// Returns 1 if packet read, 0 on idle timeout, -1 on error/disconnect.
+fn mqtt_read_packet(out_hdr: u8*, out_len: u32*, timeout_ms: u32, allow_idle: bool) -> i32 {
+    let hdr: u8 = 0;
+    let rc: i32 = mqtt_read_exact(&hdr, 1, timeout_ms, allow_idle);
+    if rc <= 0 {
+        return rc;
+    }
+
+    // Read 1..4 Remaining Length bytes
+    let rl_bytes: u8[4];
+    let rl_cnt: usize = 0;
+    let rem_len: u32 = 0;
+    while rl_cnt < 4 {
+        let r2: i32 = mqtt_read_exact(&rl_bytes[rl_cnt], 1, 1000, false);
+        if r2 <= 0 {
+            return -1;
+        }
+        rl_cnt = rl_cnt + 1;
+        let dec: i32 = zen_mqtt_decode_len(&rl_bytes[0], rl_cnt, &rem_len);
+        if dec < 0 {
+            return -1;
+        }
+        if dec > 0 {
+            break;
+        }
+    }
+
+    if (usize)rem_len > MQTT_BUF_CAP {
+        // Drain oversized packet cleanly so stream stays synchronized
+        let left: u32 = rem_len;
+        while left > 0 {
+            let chunk: usize = (usize)left;
+            if chunk > MQTT_BUF_CAP {
+                chunk = MQTT_BUF_CAP;
+            }
+            if mqtt_read_exact(&g_mqtt_rx_buf[0], chunk, 1000, false) <= 0 {
+                return -1;
+            }
+            left = left - (u32)chunk;
+        }
+        *out_hdr = hdr;
+        *out_len = 0;
+        g_mqtt_last_rx_ms = rtos::rtos_get_tick();
+        g_mqtt_rx_cnt = g_mqtt_rx_cnt + 1;
+        return 1;
+    }
+
+    if rem_len > 0 {
+        if mqtt_read_exact(&g_mqtt_rx_buf[0], (usize)rem_len, 1500, false) <= 0 {
+            return -1;
+        }
+    }
+
+    *out_hdr = hdr;
+    *out_len = rem_len;
+    g_mqtt_last_rx_ms = rtos::rtos_get_tick();
+    g_mqtt_rx_cnt = g_mqtt_rx_cnt + 1;
+    return 1;
+}
+
+fn mqtt_handle_publish(hdr: u8, rem_len: u32) {
+    if rem_len < 2 {
+        return;
+    }
+    let tlen: usize = (usize)mqtt_rd_be16(&g_mqtt_rx_buf[0]);
+    let pos: usize = 2 + tlen;
+    if pos > (usize)rem_len {
+        return;
+    }
+
+    let copy_n: usize = tlen;
+    if copy_n >= MQTT_TOPIC_CAP {
+        copy_n = MQTT_TOPIC_CAP - 1;
+    }
+    let i: usize = 0;
+    while i < copy_n {
+        g_mqtt_topic_buf[i] = (char)g_mqtt_rx_buf[2 + i];
+        i = i + 1;
+    }
+    g_mqtt_topic_buf[copy_n] = '\0';
+
+    let qos: u8 = (hdr >> 1) & 0x03;
+    let pkt_id: u16 = 0;
+    if qos > 0 {
+        if pos + 2 > (usize)rem_len {
+            return;
+        }
+        pkt_id = mqtt_rd_be16(&g_mqtt_rx_buf[pos]);
+        pos = pos + 2;
+    }
+
+    let _plen: u16 = (u16)((usize)rem_len - pos);
+    if qos == 1 {
+        // Send PUBACK (0x40, 0x02, pkt_id)
+        let ack: u8[4];
+        ack[0] = (u8)(MQTT_PKT_PUBACK << 4);
+        ack[1] = (u8)2;
+        mqtt_wr_be16(&ack[2], pkt_id);
+        let _rc: i32 = mqtt_send_raw(&ack[0], 4, 1000);
+    }
+
+    if g_mqtt_cb != NULL {
+        let _cb_ptr: void* = g_mqtt_cb;
+        let _t_ptr: char* = &g_mqtt_topic_buf[0];
+        let _p_ptr: u8* = &g_mqtt_rx_buf[pos];
+        raw {
+            ((void (*)(const char *, const uint8_t *, uint16_t))_cb_ptr)(_t_ptr, _p_ptr, _plen);
+        }
+    }
+}
+
+// Wait for a specific ACK packet type (and optional pkt_id), dispatching any
+// interleaved PUBLISH packets cleanly.
+fn mqtt_wait_ack(expect_type: u8, expect_id: u16, check_id: bool,
+                 out_code: u8*, timeout_ms: u32) -> i32 {
+    let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
+    while true {
+        let now: u32 = rtos::rtos_get_tick();
+        if (i32)(deadline - now) <= 0 {
+            return -1;
+        }
+        let hdr: u8 = 0;
+        let rem_len: u32 = 0;
+        let rc: i32 = mqtt_read_packet(&hdr, &rem_len, deadline - now, false);
+        if rc <= 0 {
+            return -1;
+        }
+        let ptype: u8 = (hdr >> 4) & 0x0F;
+        if ptype == MQTT_PKT_PUBLISH {
+            mqtt_handle_publish(hdr, rem_len);
+            continue;
+        }
+        if ptype == expect_type {
+            if check_id {
+                if rem_len < 2 || mqtt_rd_be16(&g_mqtt_rx_buf[0]) != expect_id {
+                    continue;
+                }
+            }
+            if out_code != (u8*)0 {
+                if expect_type == MQTT_PKT_CONNACK && rem_len >= 2 {
+                    *out_code = g_mqtt_rx_buf[1];
+                } else if expect_type == MQTT_PKT_SUBACK && rem_len >= 3 {
+                    *out_code = g_mqtt_rx_buf[2];
+                } else {
+                    *out_code = (u8)0;
+                }
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+// ===========================================================================
+// Public High-Level MQTT v3.1.1 Client API
+// ===========================================================================
+
+@used
+fn zen_mqtt_set_callback(cb: void*) {
+    g_mqtt_cb = cb;
+}
+
+@used
+fn zen_mqtt_connect(host: char*, port: u16,
+                    client_id: char*, user: char*, pass: char*,
+                    keepalive_sec: u16, timeout_ms: u32) -> i32 {
+    if host == (char*)0 || host[0] == '\0' {
+        return -1;
+    }
+    if g_mqtt_connected || g_mqtt_sock >= 0 {
+        zen_mqtt_disconnect();
+    }
+
+    let ip: u32 = 0;
+    if !zen_dns_resolve(host, &ip, timeout_ms) {
+        return -2; // DNS failed
+    }
+
+    let use_port: u16 = port;
+    if use_port == 0 {
+        use_port = (u16)1883;
+    }
+    let ka: u16 = keepalive_sec;
+    if ka == 0 {
+        ka = (u16)60;
+    }
+
+    let slot: i32 = zen_tcp_connect(ip, use_port, timeout_ms);
+    if slot < 0 {
+        return -3; // TCP connect failed
+    }
+
+    g_mqtt_sock      = slot;
+    g_mqtt_port      = use_port;
+    g_mqtt_keepalive = ka;
+    g_mqtt_tx_cnt    = 0;
+    g_mqtt_rx_cnt    = 0;
+    mqtt_copy_str(&g_mqtt_broker[0], 64, host);
+    if client_id != (char*)0 && client_id[0] != '\0' {
+        mqtt_copy_str(&g_mqtt_client_id[0], 48, client_id);
+    } else {
+        mqtt_copy_str(&g_mqtt_client_id[0], 48, "zenrtos-c6");
+    }
+
+    let plen: usize = zen_mqtt_build_connect(&g_mqtt_tx_buf[0], MQTT_BUF_CAP,
+                                             &g_mqtt_client_id[0], user, pass, ka);
+    if plen == 0 || mqtt_send_raw(&g_mqtt_tx_buf[0], plen, timeout_ms) < 0 {
+        mqtt_drop_session();
+        return -4;
+    }
+
+    let connack_rc: u8 = 0xFF;
+    if mqtt_wait_ack(MQTT_PKT_CONNACK, (u16)0, false, &connack_rc, timeout_ms) != 0 {
+        mqtt_drop_session();
+        return -5; // CONNACK timeout/error
+    }
+    if connack_rc != 0 {
+        mqtt_drop_session();
+        return -10 - (i32)connack_rc; // Broker refused connection (return code 1..5)
+    }
+
+    g_mqtt_connected = true;
+    return 0;
+}
+
+@used
+fn zen_mqtt_publish(topic: char*, payload: u8*, len: u16,
+                    qos: u8, retain: bool, timeout_ms: u32) -> i32 {
+    if !g_mqtt_connected || g_mqtt_sock < 0 || qos > 1 {
+        return -1;
+    }
+    let pkt_id: u16 = 0;
+    if qos > 0 {
+        pkt_id = mqtt_alloc_pkt_id();
+    }
+    let n: usize = zen_mqtt_build_publish(&g_mqtt_tx_buf[0], MQTT_BUF_CAP,
+                                          topic, payload, len, qos, retain, pkt_id);
+    if n == 0 {
+        return -2;
+    }
+    if mqtt_send_raw(&g_mqtt_tx_buf[0], n, timeout_ms) < 0 {
+        return -3;
+    }
+    if qos == 1 {
+        if mqtt_wait_ack(MQTT_PKT_PUBACK, pkt_id, true, (u8*)0, timeout_ms) != 0 {
+            return -4;
+        }
+    }
+    return 0;
+}
+
+@used
+fn zen_mqtt_subscribe(topic: char*, qos: u8, timeout_ms: u32) -> i32 {
+    if !g_mqtt_connected || g_mqtt_sock < 0 || qos > 1 {
+        return -1;
+    }
+    let pkt_id: u16 = mqtt_alloc_pkt_id();
+    let n: usize = zen_mqtt_build_subscribe(&g_mqtt_tx_buf[0], MQTT_BUF_CAP,
+                                            pkt_id, topic, qos);
+    if n == 0 {
+        return -2;
+    }
+    if mqtt_send_raw(&g_mqtt_tx_buf[0], n, timeout_ms) < 0 {
+        return -3;
+    }
+    let sub_rc: u8 = 0x80;
+    if mqtt_wait_ack(MQTT_PKT_SUBACK, pkt_id, true, &sub_rc, timeout_ms) != 0 {
+        return -4;
+    }
+    if sub_rc == 0x80 {
+        return -5; // Broker rejected subscription
+    }
+    return 0;
+}
+
+@used
+fn zen_mqtt_unsubscribe(topic: char*, timeout_ms: u32) -> i32 {
+    if !g_mqtt_connected || g_mqtt_sock < 0 {
+        return -1;
+    }
+    let pkt_id: u16 = mqtt_alloc_pkt_id();
+    let n: usize = zen_mqtt_build_unsubscribe(&g_mqtt_tx_buf[0], MQTT_BUF_CAP, pkt_id, topic);
+    if n == 0 {
+        return -2;
+    }
+    if mqtt_send_raw(&g_mqtt_tx_buf[0], n, timeout_ms) < 0 {
+        return -3;
+    }
+    if mqtt_wait_ack(MQTT_PKT_UNSUBACK, pkt_id, true, (u8*)0, timeout_ms) != 0 {
+        return -4;
+    }
+    return 0;
+}
+
+@used
+fn zen_mqtt_ping(timeout_ms: u32) -> i32 {
+    if !g_mqtt_connected || g_mqtt_sock < 0 {
+        return -1;
+    }
+    let pkt: u8[2];
+    pkt[0] = (u8)(MQTT_PKT_PINGREQ << 4);
+    pkt[1] = (u8)0;
+    if mqtt_send_raw(&pkt[0], 2, timeout_ms) < 0 {
+        return -2;
+    }
+    if mqtt_wait_ack(MQTT_PKT_PINGRESP, (u16)0, false, (u8*)0, timeout_ms) != 0 {
+        return -3;
+    }
+    return 0;
+}
+
+@used
+fn zen_mqtt_poll(timeout_ms: u32) -> i32 {
+    if !g_mqtt_connected || g_mqtt_sock < 0 {
+        return -1;
+    }
+
+    // Automatic Keep-Alive PINGREQ at 75% of keepalive interval
+    if g_mqtt_keepalive > 0 {
+        let now: u32 = rtos::rtos_get_tick();
+        let ka_ms: u32 = (u32)g_mqtt_keepalive * 750;
+        if (now - g_mqtt_last_tx_ms) >= ka_ms {
+            let pkt: u8[2];
+            pkt[0] = (u8)(MQTT_PKT_PINGREQ << 4);
+            pkt[1] = (u8)0;
+            if mqtt_send_raw(&pkt[0], 2, 1000) < 0 {
+                return -1;
+            }
+        }
+    }
+
+    let hdr: u8 = 0;
+    let rem_len: u32 = 0;
+    let rc: i32 = mqtt_read_packet(&hdr, &rem_len, timeout_ms, true);
+    if rc <= 0 {
+        return rc;
+    }
+
+    let ptype: u8 = (hdr >> 4) & 0x0F;
+    if ptype == MQTT_PKT_PUBLISH {
+        mqtt_handle_publish(hdr, rem_len);
+    }
+    return 1;
+}
+
+@used
+fn zen_mqtt_disconnect() {
+    if g_mqtt_connected && g_mqtt_sock >= 0 {
+        let pkt: u8[2];
+        pkt[0] = (u8)(MQTT_PKT_DISCONNECT << 4);
+        pkt[1] = (u8)0;
+        let _rc: i32 = mqtt_send_raw(&pkt[0], 2, 500);
+    }
+    mqtt_drop_session();
+}
+
+// ===========================================================================
+// Session Status Helpers
+// ===========================================================================
+
+@used
+fn zen_mqtt_is_connected() -> bool {
+    return g_mqtt_connected && g_mqtt_sock >= 0 &&
+           zen_tcp_slot_state(g_mqtt_sock) != MQTT_TCP_CLOSED;
+}
+
+@used
+fn zen_mqtt_get_broker() -> char* {
+    return &g_mqtt_broker[0];
+}
+
+@used
+fn zen_mqtt_get_port() -> u16 {
+    return g_mqtt_port;
+}
+
+@used
+fn zen_mqtt_get_client_id() -> char* {
+    return &g_mqtt_client_id[0];
+}
+
+@used
+fn zen_mqtt_get_keepalive() -> u16 {
+    return g_mqtt_keepalive;
+}
+
+@used
+fn zen_mqtt_get_tx_count() -> u32 {
+    return g_mqtt_tx_cnt;
+}
+
+@used
+fn zen_mqtt_get_rx_count() -> u32 {
+    return g_mqtt_rx_cnt;
+}

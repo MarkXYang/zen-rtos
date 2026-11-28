@@ -8,6 +8,7 @@
 #include "zen_net_utils.h"
 #include "zen_tcp.h"
 #include "zen_net6.h"
+#include "zen_mqtt.h"
 
 void bsp_uart_puts(const char *s) { (void)s; }
 
@@ -939,6 +940,186 @@ static void test_zen_net6_ipv6_slaac_ndp_and_ping6(void) {
     printf("          IPv6 RFC 5952, SLAAC RA, NDP NS->NA, ICMPv6 Echo & DNS AAAA verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 19: ZenMQTT Phase 6.1 (MQTT v3.1.1 Codec, Wildcards & Loopback Broker)
+// -------------------------------------------------------------------------
+static uint32_t g_mock_mqtt_srv_seq = 0x60000001U;
+static int      g_mock_mqtt_puback_seen = 0;
+static int      g_mock_mqtt_cb_count = 0;
+static char     g_mock_mqtt_last_topic[64];
+static char     g_mock_mqtt_last_payload[64];
+
+static void test_mqtt_on_msg(const char *topic, const uint8_t *payload, uint16_t len) {
+    g_mock_mqtt_cb_count++;
+    snprintf(g_mock_mqtt_last_topic, sizeof(g_mock_mqtt_last_topic), "%s", topic);
+    size_t n = (len < sizeof(g_mock_mqtt_last_payload) - 1) ? len : sizeof(g_mock_mqtt_last_payload) - 1;
+    memcpy(g_mock_mqtt_last_payload, payload, n);
+    g_mock_mqtt_last_payload[n] = '\0';
+}
+
+static int32_t mock_mqtt_broker_tx(const uint8_t *frame, uint16_t len) {
+    mock_eth_tx(frame, len);
+    if (len < 14 + 20 + 20 || frame[12] != 0x08 || frame[13] != 0x00 || frame[23] != 6) {
+        return 0;
+    }
+    const uint8_t *tcp = frame + 34;
+    uint16_t cli_port = (uint16_t)((tcp[0] << 8) | tcp[1]);
+    uint16_t srv_port = (uint16_t)((tcp[2] << 8) | tcp[3]);
+    uint32_t cli_seq  = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) |
+                        ((uint32_t)tcp[6] << 8)  | tcp[7];
+    uint8_t  flags    = tcp[13];
+    size_t   hdr_len  = (size_t)((tcp[12] >> 4) & 0x0FU) * 4U;
+    size_t   ip_len   = (size_t)((frame[16] << 8) | frame[17]);
+    size_t   dlen     = (ip_len > 20U + hdr_len) ? (ip_len - 20U - hdr_len) : 0U;
+
+    static const uint8_t sta_mac[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+
+    if ((flags & 0x02U) && !(flags & 0x10U)) {
+        g_mock_mqtt_srv_seq = 0x60000001U;
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, 0x60000000U, cli_seq + 1U, 0x12U, NULL, 0);
+        return 0;
+    }
+    if (dlen == 0) {
+        return 0;
+    }
+
+    const uint8_t *mp = tcp + hdr_len;
+    uint8_t ptype = (uint8_t)((mp[0] >> 4) & 0x0FU);
+    uint8_t resp[128];
+    uint16_t rlen = 0;
+
+    if (ptype == ZEN_MQTT_PKT_CONNECT) {
+        resp[0] = 0x20; resp[1] = 0x02; resp[2] = 0x00; resp[3] = 0x00; // CONNACK OK
+        rlen = 4;
+    } else if (ptype == ZEN_MQTT_PKT_PUBLISH) {
+        uint8_t qos = (uint8_t)((mp[0] >> 1) & 0x03U);
+        if (qos == 1) {
+            uint32_t rl = 0;
+            int32_t rln = zen_mqtt_decode_len(mp + 1, dlen - 1, &rl);
+            size_t off = 1 + (size_t)rln;
+            uint16_t tlen = (uint16_t)((mp[off] << 8) | mp[off + 1]);
+            uint16_t pid  = (uint16_t)((mp[off + 2 + tlen] << 8) | mp[off + 3 + tlen]);
+            resp[0] = 0x40; resp[1] = 0x02; resp[2] = (uint8_t)(pid >> 8); resp[3] = (uint8_t)pid;
+            rlen = 4;
+        } else {
+            // ACK client TCP segment without MQTT reply
+            inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                            srv_port, cli_port, g_mock_mqtt_srv_seq, cli_seq + (uint32_t)dlen,
+                            0x10U, NULL, 0);
+            return 0;
+        }
+    } else if (ptype == ZEN_MQTT_PKT_SUBSCRIBE) {
+        uint32_t rl = 0;
+        int32_t rln = zen_mqtt_decode_len(mp + 1, dlen - 1, &rl);
+        size_t off = 1 + (size_t)rln;
+        uint16_t pid = (uint16_t)((mp[off] << 8) | mp[off + 1]);
+        // SUBACK + immediate QoS 1 PUBLISH from broker on "zenrtos/cmd/led" -> "green"
+        resp[0] = 0x90; resp[1] = 0x03; resp[2] = (uint8_t)(pid >> 8); resp[3] = (uint8_t)pid; resp[4] = 0x01;
+        size_t pub_len = zen_mqtt_build_publish(resp + 5, sizeof(resp) - 5,
+                                                "zenrtos/cmd/led", (const uint8_t *)"green", 5, 1, false, 0x0042);
+        rlen = (uint16_t)(5 + pub_len);
+    } else if (ptype == ZEN_MQTT_PKT_PUBACK) {
+        g_mock_mqtt_puback_seen++;
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_mock_mqtt_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x10U, NULL, 0);
+        return 0;
+    } else if (ptype == ZEN_MQTT_PKT_PINGREQ) {
+        resp[0] = 0xD0; resp[1] = 0x00; // PINGRESP
+        rlen = 2;
+    } else if (ptype == ZEN_MQTT_PKT_DISCONNECT) {
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_mock_mqtt_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x11U, NULL, 0);
+        return 0;
+    }
+
+    if (rlen > 0) {
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_mock_mqtt_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x18U, resp, rlen);
+        g_mock_mqtt_srv_seq += rlen;
+    }
+    return 0;
+}
+
+static void test_zen_mqtt_v311(void) {
+    printf("[TEST 19] Verifying ZenMQTT v3.1.1 codec, wildcards & loopback session...\n");
+
+    // 1. Remaining Length codec (1..4 bytes + malformed)
+    uint8_t enc[4];
+    uint32_t dec_val = 0;
+    static const uint32_t lens[] = { 0, 127, 128, 16383, 16384, 2097151, 2097152, 268435455 };
+    static const size_t   exp_n[] = { 1, 1, 2, 2, 3, 3, 4, 4 };
+    for (size_t i = 0; i < 8; i++) {
+        size_t n = zen_mqtt_encode_len(lens[i], enc);
+        assert(n == exp_n[i]);
+        int32_t dn = zen_mqtt_decode_len(enc, n, &dec_val);
+        assert(dn == (int32_t)n && dec_val == lens[i]);
+    }
+    uint8_t bad_rl[4] = { 0xFF, 0xFF, 0xFF, 0x80 };
+    assert(zen_mqtt_decode_len(bad_rl, 4, &dec_val) == -1);
+
+    // 2. Topic wildcard matching ('+' and '#', plus '$SYS' exclusion)
+    assert(zen_mqtt_topic_match("zenrtos/telemetry", "zenrtos/telemetry"));
+    assert(!zen_mqtt_topic_match("zenrtos/telemetry", "zenrtos/status"));
+    assert(zen_mqtt_topic_match("zenrtos/+/temp", "zenrtos/c6/temp"));
+    assert(!zen_mqtt_topic_match("zenrtos/+/temp", "zenrtos/c6/sub/temp"));
+    assert(zen_mqtt_topic_match("zenrtos/cmd/#", "zenrtos/cmd/led"));
+    assert(zen_mqtt_topic_match("zenrtos/cmd/#", "zenrtos/cmd/led/rgb"));
+    assert(zen_mqtt_topic_match("zenrtos/cmd/#", "zenrtos/cmd"));
+    assert(!zen_mqtt_topic_match("#", "$SYS/broker/clients"));
+    assert(!zen_mqtt_topic_match("+/broker", "$SYS/broker"));
+    assert(zen_mqtt_topic_match("$SYS/#", "$SYS/broker/clients"));
+
+    // 3. CONNECT packet wire layout verification (with user/pass)
+    uint8_t pkt[128];
+    size_t clen = zen_mqtt_build_connect(pkt, sizeof(pkt), "c6", "u", "p", 60);
+    assert(clen > 12 && pkt[0] == 0x10 && memcmp(pkt + 4, "MQTT", 4) == 0);
+    assert(pkt[8] == 0x04 && pkt[9] == 0xC2 && pkt[10] == 0x00 && pkt[11] == 60);
+
+    // 4. End-to-end MQTT session over ZenTCP loopback mock broker
+    static const uint8_t sta_mac[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+    zen_net_init(sta_mac, (void *)mock_mqtt_broker_tx);
+    zen_net_set_static(0xC0A8018EU, 0xFFFFFF00U, 0xC0A80101U, 0xC0A80101U);
+    zen_net_set_link(true);
+
+    // Seed ARP cache for 192.168.1.1
+    uint8_t arp_rep[42];
+    memset(arp_rep, 0, sizeof(arp_rep));
+    memcpy(arp_rep + 0, sta_mac, 6);
+    memcpy(arp_rep + 6, gw_mac, 6);
+    arp_rep[12] = 0x08; arp_rep[13] = 0x06;
+    arp_rep[15] = 1; arp_rep[16] = 0x08; arp_rep[18] = 6; arp_rep[19] = 4; arp_rep[21] = 2;
+    memcpy(arp_rep + 22, gw_mac, 6);
+    arp_rep[28] = 192; arp_rep[29] = 168; arp_rep[30] = 1; arp_rep[31] = 1;
+    zen_net_rx_frame(arp_rep, sizeof(arp_rep));
+
+    g_mock_mqtt_puback_seen = 0;
+    g_mock_mqtt_cb_count = 0;
+    zen_mqtt_set_callback((void *)test_mqtt_on_msg);
+
+    assert(zen_mqtt_connect("192.168.1.1", 1883, "zenrtos-c6", NULL, NULL, 60, 200) == 0);
+    assert(zen_mqtt_is_connected());
+    assert(zen_mqtt_publish("zenrtos/telemetry", (const uint8_t *)"{\"t\":26}", 8, 0, false, 200) == 0);
+    assert(zen_mqtt_publish("zenrtos/telemetry", (const uint8_t *)"{\"t\":27}", 8, 1, false, 200) == 0);
+    assert(zen_mqtt_subscribe("zenrtos/cmd/#", 1, 200) == 0);
+    // Poll must receive broker's QoS 1 PUBLISH, invoke callback, and auto-send PUBACK
+    assert(zen_mqtt_poll(200) == 1);
+    assert(g_mock_mqtt_cb_count == 1);
+    assert(strcmp(g_mock_mqtt_last_topic, "zenrtos/cmd/led") == 0);
+    assert(strcmp(g_mock_mqtt_last_payload, "green") == 0);
+    assert(g_mock_mqtt_puback_seen == 1);
+    assert(zen_mqtt_ping(200) == 0);
+    zen_mqtt_disconnect();
+    assert(!zen_mqtt_is_connected());
+
+    printf("          MQTT v3.1.1 codec, wildcards, QoS 0/1, SUB/PUBACK & PING verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -962,9 +1143,10 @@ int main(void) {
     test_zen_net_utils_dns_and_sntp();
     test_zen_tcp_and_http();
     test_zen_net6_ipv6_slaac_ndp_and_ping6();
+    test_zen_mqtt_v311();
 
     printf("====================================================\n");
-    printf("  ALL 18 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 19 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }

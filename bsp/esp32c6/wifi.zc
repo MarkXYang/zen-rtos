@@ -92,7 +92,28 @@ extern fn zen_net6_ping(dst_ip6: u8*, seq: u16, timeout_ms: u32, out_rtt_ms: u32
 extern fn zen_ip6_format(ip: u8*, buf: char*, cap: usize);
 extern fn zen_dns_resolve6(host: char*, out_ip6: u8*, timeout_ms: u32) -> bool;
 
+// ZenMQTT Phase 6.1 MQTT v3.1.1 Client API (net/zen_mqtt.zc)
+extern fn zen_mqtt_set_callback(cb: void*);
+extern fn zen_mqtt_connect(host: char*, port: u16,
+                           client_id: char*, user: char*, pass: char*,
+                           keepalive_sec: u16, timeout_ms: u32) -> i32;
+extern fn zen_mqtt_publish(topic: char*, payload: u8*, len: u16,
+                           qos: u8, retain: bool, timeout_ms: u32) -> i32;
+extern fn zen_mqtt_subscribe(topic: char*, qos: u8, timeout_ms: u32) -> i32;
+extern fn zen_mqtt_unsubscribe(topic: char*, timeout_ms: u32) -> i32;
+extern fn zen_mqtt_ping(timeout_ms: u32) -> i32;
+extern fn zen_mqtt_poll(timeout_ms: u32) -> i32;
+extern fn zen_mqtt_disconnect();
+extern fn zen_mqtt_is_connected() -> bool;
+extern fn zen_mqtt_get_broker() -> char*;
+extern fn zen_mqtt_get_port() -> u16;
+extern fn zen_mqtt_get_client_id() -> char*;
+extern fn zen_mqtt_get_keepalive() -> u16;
+extern fn zen_mqtt_get_tx_count() -> u32;
+extern fn zen_mqtt_get_rx_count() -> u32;
+
 let g_http_rx_buf: u8[1024];
+let g_mqtt_sub_rx_count: u32 = 0;
 
 fn wifi_put_hex_byte(b: u8) {
     let hex: char* = "0123456789ABCDEF";
@@ -968,9 +989,244 @@ fn cmd_ping6(cmd: char*) {
     bsp_uart_puts(" ---\n");
 }
 
+fn shell_mqtt_on_msg(topic: char*, payload: u8*, len: u16) {
+    bsp_uart_puts("  [");
+    bsp_uart_puts(topic);
+    bsp_uart_puts("] ");
+    let i: u32 = 0;
+    while i < (u32)len {
+        let ch: u8 = payload[i];
+        if ch >= 32 && ch <= 126 {
+            bsp_uart_putc((char)ch);
+        } else {
+            bsp_uart_putc('.');
+        }
+        if (i & 63) == 63 {
+            rtos::rtos_delay(2);
+        }
+        i = i + 1;
+    }
+    bsp_uart_puts("\n");
+    g_mqtt_sub_rx_count = g_mqtt_sub_rx_count + 1;
+}
+
+fn cmd_mqtt(cmd: char*) {
+    if wifi_starts_with(cmd, "mqtt status") || cmd[4] == '\0' {
+        if zen_mqtt_is_connected() {
+            bsp_uart_puts("[mqtt] Connected: ");
+            bsp_uart_puts(zen_mqtt_get_broker());
+            bsp_uart_putc(':');
+            bsp_uart_putdec((u32)zen_mqtt_get_port());
+            bsp_uart_puts(" (client='");
+            bsp_uart_puts(zen_mqtt_get_client_id());
+            bsp_uart_puts("', keepalive=");
+            bsp_uart_putdec((u32)zen_mqtt_get_keepalive());
+            bsp_uart_puts("s, tx=");
+            bsp_uart_putdec(zen_mqtt_get_tx_count());
+            bsp_uart_puts(", rx=");
+            bsp_uart_putdec(zen_mqtt_get_rx_count());
+            bsp_uart_puts(")\n");
+        } else {
+            bsp_uart_puts("[mqtt] Disconnected.\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "mqtt disconnect") {
+        zen_mqtt_disconnect();
+        bsp_uart_puts("[mqtt] Disconnected.\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "mqtt ping") {
+        if !zen_mqtt_is_connected() {
+            bsp_uart_puts("[mqtt] Not connected.\n");
+            return;
+        }
+        if zen_mqtt_ping(3000) == 0 {
+            bsp_uart_puts("[mqtt] PINGRESP OK.\n");
+        } else {
+            bsp_uart_puts("[mqtt] PING failed or timed out.\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "mqtt connect ") {
+        if !zen_net_is_up() {
+            bsp_uart_puts("Network interface is DOWN.\n");
+            return;
+        }
+        let arg: char* = &cmd[13];
+        let broker: char[64];
+        if wifi_copy_token(arg, &broker[0], 64) == 0 {
+            bsp_uart_puts("Usage: mqtt connect <broker> [port] [client_id] [user] [pass]\n");
+            return;
+        }
+        let port: u32 = 1883;
+        let cid: char[48];
+        cid[0] = '\0';
+        let user: char[32];
+        user[0] = '\0';
+        let pass: char[32];
+        pass[0] = '\0';
+
+        let p2: char* = wifi_skip_token(arg);
+        if p2[0] != '\0' {
+            let parsed: u32 = 0;
+            if wifi_parse_u32(p2, &parsed) && parsed > 0 && parsed <= 65535 {
+                port = parsed;
+                let p3: char* = wifi_skip_token(p2);
+                if p3[0] != '\0' {
+                    let _l3: u32 = wifi_copy_token(p3, &cid[0], 48);
+                    let p4: char* = wifi_skip_token(p3);
+                    if p4[0] != '\0' {
+                        let _l4: u32 = wifi_copy_token(p4, &user[0], 32);
+                        let p5: char* = wifi_skip_token(p4);
+                        if p5[0] != '\0' {
+                            let _l5: u32 = wifi_copy_token(p5, &pass[0], 32);
+                        }
+                    }
+                }
+            } else {
+                let _l2: u32 = wifi_copy_token(p2, &cid[0], 48);
+            }
+        }
+
+        zen_mqtt_set_callback((void*)shell_mqtt_on_msg);
+        let rc: i32 = zen_mqtt_connect(&broker[0], (u16)port,
+                                       &cid[0], &user[0], &pass[0], (u16)60, 4000);
+        if rc == 0 {
+            bsp_uart_puts("[mqtt] Connected to ");
+            bsp_uart_puts(&broker[0]);
+            bsp_uart_putc(':');
+            bsp_uart_putdec(port);
+            bsp_uart_puts(" (CONNACK ok, client='");
+            bsp_uart_puts(zen_mqtt_get_client_id());
+            bsp_uart_puts("', keepalive=60s)\n");
+        } else {
+            bsp_uart_puts("[mqtt] Connect failed (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "mqtt pub ") {
+        if !zen_mqtt_is_connected() {
+            bsp_uart_puts("[mqtt] Not connected (run 'mqtt connect <broker>' first).\n");
+            return;
+        }
+        let arg: char* = &cmd[9];
+        let topic: char[64];
+        if wifi_copy_token(arg, &topic[0], 64) == 0 {
+            bsp_uart_puts("Usage: mqtt pub <topic> <message> [qos]\n");
+            return;
+        }
+        let msg: char* = wifi_skip_token(arg);
+        let mlen: u32 = 0;
+        while msg[mlen] != '\0' {
+            mlen = mlen + 1;
+        }
+        if mlen == 0 {
+            bsp_uart_puts("Usage: mqtt pub <topic> <message> [qos]\n");
+            return;
+        }
+        // Optional trailing " 0" or " 1" selects QoS
+        let qos: u8 = 0;
+        if mlen >= 3 && msg[mlen - 2] == ' ' && (msg[mlen - 1] == '0' || msg[mlen - 1] == '1') {
+            qos = (u8)((u8)msg[mlen - 1] - (u8)'0');
+            mlen = mlen - 2;
+        }
+        let rc: i32 = zen_mqtt_publish(&topic[0], (u8*)msg, (u16)mlen, qos, false, 3000);
+        if rc == 0 {
+            bsp_uart_puts("[mqtt] Published ");
+            bsp_uart_putdec(mlen);
+            bsp_uart_puts(" B to '");
+            bsp_uart_puts(&topic[0]);
+            bsp_uart_puts("' (QoS ");
+            bsp_uart_putdec((u32)qos);
+            bsp_uart_puts(")\n");
+        } else {
+            bsp_uart_puts("[mqtt] Publish failed (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "mqtt sub ") {
+        if !zen_mqtt_is_connected() {
+            bsp_uart_puts("[mqtt] Not connected (run 'mqtt connect <broker>' first).\n");
+            return;
+        }
+        let arg: char* = &cmd[9];
+        let topic: char[64];
+        if wifi_copy_token(arg, &topic[0], 64) == 0 {
+            bsp_uart_puts("Usage: mqtt sub <topic> [listen_sec]\n");
+            return;
+        }
+        let listen_s: u32 = 10;
+        let t_arg: char* = wifi_skip_token(arg);
+        if t_arg[0] != '\0' {
+            let parsed: u32 = 0;
+            if wifi_parse_u32(t_arg, &parsed) && parsed > 0 && parsed <= 120 {
+                listen_s = parsed;
+            }
+        }
+        zen_mqtt_set_callback((void*)shell_mqtt_on_msg);
+        let rc: i32 = zen_mqtt_subscribe(&topic[0], (u8)0, 3000);
+        if rc != 0 {
+            bsp_uart_puts("[mqtt] Subscribe failed (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(")\n");
+            return;
+        }
+        g_mqtt_sub_rx_count = 0;
+        bsp_uart_puts("[mqtt] Subscribed to '");
+        bsp_uart_puts(&topic[0]);
+        bsp_uart_puts("' (listening ");
+        bsp_uart_putdec(listen_s);
+        bsp_uart_puts("s)...\n");
+
+        let end_ms: u32 = rtos::rtos_get_tick() + listen_s * 1000;
+        while (i32)(end_ms - rtos::rtos_get_tick()) > 0 {
+            let rem: u32 = end_ms - rtos::rtos_get_tick();
+            if rem > 500 { rem = 500; }
+            let pr: i32 = zen_mqtt_poll(rem);
+            if pr < 0 {
+                bsp_uart_puts("[mqtt] Connection closed by broker.\n");
+                break;
+            }
+        }
+        bsp_uart_puts("[mqtt] Done (");
+        bsp_uart_putdec(g_mqtt_sub_rx_count);
+        bsp_uart_puts(" messages received).\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "mqtt unsub ") {
+        if !zen_mqtt_is_connected() {
+            bsp_uart_puts("[mqtt] Not connected.\n");
+            return;
+        }
+        let topic: char[64];
+        if wifi_copy_token(&cmd[11], &topic[0], 64) == 0 {
+            bsp_uart_puts("Usage: mqtt unsub <topic>\n");
+            return;
+        }
+        if zen_mqtt_unsubscribe(&topic[0], 3000) == 0 {
+            bsp_uart_puts("[mqtt] Unsubscribed from '");
+            bsp_uart_puts(&topic[0]);
+            bsp_uart_puts("'\n");
+        } else {
+            bsp_uart_puts("[mqtt] Unsubscribe failed.\n");
+        }
+        return;
+    }
+    bsp_uart_puts("Usage: mqtt [connect <broker> [port] [cid] [user] [pass] | pub <topic> <msg> [qos] | sub <topic> [sec] | unsub <topic> | ping | status | disconnect]\n");
+}
+
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell
 @used
 fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if wifi_starts_with(cmd, "mqtt") && (cmd[4] == '\0' || cmd[4] == ' ') {
+        cmd_mqtt(cmd);
+        return true;
+    }
     if wifi_starts_with(cmd, "ndp") && (cmd[3] == '\0' || cmd[3] == ' ') {
         cmd_ndp(cmd);
         return true;
