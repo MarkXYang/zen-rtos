@@ -1,0 +1,705 @@
+// ZenWS: Freestanding RFC 6455 WebSocket Client in Zen-C
+// Runs directly atop net/zen_tcp.zc, net/net_utils.zc (DNS), and
+// bsp/esp32c6/wpa2_crypto.zc (wpa2_sha1_vec) with zero heap allocation.
+// Supports: HTTP/1.1 101 Upgrade + Sec-WebSocket-Accept SHA-1/Base64 verification,
+//           mandatory MASK=1 client framing (7-bit & 16-bit lengths),
+//           Text/Binary/Close frames, and automatic masked Ping -> Pong replies.
+
+import "rtos.h" as rtos;
+
+// ZenTCP, DNS & SHA-1 hooks
+extern fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
+extern fn zen_tcp_connect(dst_ip: u32, dst_port: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_send(slot: i32, data: u8*, len: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_close(slot: i32);
+extern fn zen_tcp_slot_state(slot: i32) -> u32;
+extern fn wpa2_sha1_vec(num_elem: usize, addr: u8**, len: usize*, mac: u8*);
+
+// Constants (unique WS_ prefix across Zen-C translation units)
+def WS_OP_CONT: u8     = 0x0;
+def WS_OP_TEXT: u8     = 0x1;
+def WS_OP_BIN: u8      = 0x2;
+def WS_OP_CLOSE: u8    = 0x8;
+def WS_OP_PING: u8     = 0x9;
+def WS_OP_PONG: u8     = 0xA;
+
+def WS_TCP_CLOSED: u32 = 0;
+def WS_TX_CAP: usize   = 640;
+def WS_HDR_CAP: usize  = 512;
+
+// Static client state (zero heap, minimal task stack usage)
+let g_ws_sock: i32       = -1;
+let g_ws_connected: bool = false;
+let g_ws_port: u16       = 80;
+let g_ws_tx_cnt: u32     = 0;
+let g_ws_rx_cnt: u32     = 0;
+let g_ws_prng: u32       = 0xA5C3F197;
+
+let g_ws_host: char[64];
+let g_ws_path: char[64];
+let g_ws_tx_buf: u8[640];
+let g_ws_hdr_buf: u8[512];
+let g_ws_ctrl_buf: u8[128];
+
+fn ws_strlen(s: char*) -> usize {
+    if s == (char*)0 {
+        return 0;
+    }
+    let n: usize = 0;
+    while s[n] != '\0' {
+        n = n + 1;
+    }
+    return n;
+}
+
+fn ws_copy_str(dst: char*, cap: usize, src: char*) {
+    if dst == (char*)0 || cap == 0 {
+        return;
+    }
+    let i: usize = 0;
+    if src != (char*)0 {
+        while src[i] != '\0' && i + 1 < cap {
+            dst[i] = src[i];
+            i = i + 1;
+        }
+    }
+    dst[i] = '\0';
+}
+
+fn ws_append_str(dst: u8*, pos: usize, cap: usize, s: char*) -> usize {
+    let p: usize = pos;
+    let i: usize = 0;
+    while s[i] != '\0' && p < cap {
+        dst[p] = (u8)s[i];
+        p = p + 1;
+        i = i + 1;
+    }
+    return p;
+}
+
+fn ws_append_u16(dst: u8*, pos: usize, cap: usize, val: u16) -> usize {
+    let tmp: char[8];
+    let n: usize = 0;
+    let v: u32 = (u32)val;
+    if v == 0 {
+        tmp[0] = '0';
+        n = 1;
+    } else {
+        while v > 0 && n < 7 {
+            tmp[n] = (char)((u8)'0' + (u8)(v % 10));
+            v = v / 10;
+            n = n + 1;
+        }
+    }
+    let p: usize = pos;
+    while n > 0 && p < cap {
+        n = n - 1;
+        dst[p] = (u8)tmp[n];
+        p = p + 1;
+    }
+    return p;
+}
+
+fn ws_next_rand_bytes(out: u8*, n: usize) {
+    let s: u32 = g_ws_prng ^ (rtos::rtos_get_tick() * 2654435761) ^ 0x9E3779B9;
+    if s == 0 {
+        s = 0x12345678;
+    }
+    let i: usize = 0;
+    while i < n {
+        s = s ^ (s << 13);
+        s = s ^ (s >> 17);
+        s = s ^ (s << 5);
+        out[i] = (u8)(s & 0xFF);
+        i = i + 1;
+    }
+    g_ws_prng = s;
+}
+
+fn ws_tolower(c: u8) -> u8 {
+    if c >= (u8)'A' && c <= (u8)'Z' {
+        return c + (u8)32;
+    }
+    return c;
+}
+
+// ===========================================================================
+// Low-Level RFC 6455 Base64, Sec-WebSocket-Accept & Frame Codec
+// ===========================================================================
+
+@used
+fn zen_base64_encode(input: u8*, in_len: usize, out: char*, out_cap: usize) -> usize {
+    if out == (char*)0 || out_cap == 0 {
+        return 0;
+    }
+    let b64: char* = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let need: usize = ((in_len + 2) / 3) * 4;
+    if need + 1 > out_cap {
+        out[0] = '\0';
+        return 0;
+    }
+    let i: usize = 0;
+    let o: usize = 0;
+    while i < in_len {
+        let a: u32 = (u32)input[i];
+        let b: u32 = 0;
+        let c: u32 = 0;
+        let rem: usize = in_len - i;
+        if rem > 1 { b = (u32)input[i + 1]; }
+        if rem > 2 { c = (u32)input[i + 2]; }
+        let triple: u32 = (a << 16) | (b << 8) | c;
+        out[o + 0] = b64[(triple >> 18) & 0x3F];
+        out[o + 1] = b64[(triple >> 12) & 0x3F];
+        if rem > 1 {
+            out[o + 2] = b64[(triple >> 6) & 0x3F];
+        } else {
+            out[o + 2] = '=';
+        }
+        if rem > 2 {
+            out[o + 3] = b64[triple & 0x3F];
+        } else {
+            out[o + 3] = '=';
+        }
+        i = i + 3;
+        o = o + 4;
+    }
+    out[o] = '\0';
+    return o;
+}
+
+@used
+fn zen_ws_compute_accept(sec_key: char*, out_accept: char*, out_cap: usize) -> bool {
+    if sec_key == (char*)0 || out_accept == (char*)0 || out_cap < 29 {
+        return false;
+    }
+    let guid: char* = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let addr: u8*[2];
+    let lens: usize[2];
+    addr[0] = (u8*)sec_key;
+    lens[0] = ws_strlen(sec_key);
+    addr[1] = (u8*)guid;
+    lens[1] = 36;
+
+    let sha: u8[20];
+    wpa2_sha1_vec(2, &addr[0], &lens[0], &sha[0]);
+    return zen_base64_encode(&sha[0], 20, out_accept, out_cap) == 28;
+}
+
+@used
+fn zen_ws_build_frame(out: u8*, out_cap: usize, opcode: u8,
+                      payload: u8*, plen: u16, mask_key: u8*) -> usize {
+    if out == (u8*)0 || mask_key == (u8*)0 {
+        return 0;
+    }
+    let hdr_len: usize = 2 + 4; // FIN/op + MASK/len + 4B mask
+    if plen >= 126 {
+        hdr_len = hdr_len + 2;
+    }
+    if hdr_len + (usize)plen > out_cap {
+        return 0;
+    }
+
+    let pos: usize = 0;
+    out[pos] = (u8)0x80 | (opcode & (u8)0x0F); // FIN=1
+    pos = pos + 1;
+    if plen < 126 {
+        out[pos] = (u8)0x80 | (u8)plen; // MASK=1
+        pos = pos + 1;
+    } else {
+        out[pos]     = (u8)0x80 | (u8)126;
+        out[pos + 1] = (u8)(plen >> 8);
+        out[pos + 2] = (u8)(plen & 0xFF);
+        pos = pos + 3;
+    }
+
+    out[pos + 0] = mask_key[0];
+    out[pos + 1] = mask_key[1];
+    out[pos + 2] = mask_key[2];
+    out[pos + 3] = mask_key[3];
+    pos = pos + 4;
+
+    let i: usize = 0;
+    while i < (usize)plen {
+        out[pos + i] = payload[i] ^ mask_key[i & 3];
+        i = i + 1;
+    }
+    return pos + (usize)plen;
+}
+
+@used
+fn zen_ws_parse_frame(input: u8*, in_len: usize,
+                      out_opcode: u8*, out_payload: u8*,
+                      out_cap: u16, out_plen: u16*) -> i32 {
+    if input == (u8*)0 || in_len < 2 {
+        return 0;
+    }
+    let opcode: u8 = input[0] & (u8)0x0F;
+    let masked: bool = (input[1] & (u8)0x80) != 0;
+    let len7: u8 = input[1] & (u8)0x7F;
+    let pos: usize = 2;
+    let plen: usize = (usize)len7;
+
+    if len7 == 126 {
+        if in_len < 4 { return 0; }
+        plen = ((usize)input[2] << 8) | (usize)input[3];
+        pos = 4;
+    } else if len7 == 127 {
+        if in_len < 10 { return 0; }
+        // Only support frames up to 65535 bytes on MCU
+        if input[2] != 0 || input[3] != 0 || input[4] != 0 || input[5] != 0 ||
+           input[6] != 0 || input[7] != 0 {
+            return -1;
+        }
+        plen = ((usize)input[8] << 8) | (usize)input[9];
+        pos = 10;
+    }
+
+    let mkey: u8[4];
+    mkey[0] = (u8)0; mkey[1] = (u8)0; mkey[2] = (u8)0; mkey[3] = (u8)0;
+    if masked {
+        if in_len < pos + 4 { return 0; }
+        mkey[0] = input[pos + 0];
+        mkey[1] = input[pos + 1];
+        mkey[2] = input[pos + 2];
+        mkey[3] = input[pos + 3];
+        pos = pos + 4;
+    }
+
+    if in_len < pos + plen {
+        return 0;
+    }
+
+    let copy_n: usize = plen;
+    if copy_n > (usize)out_cap {
+        copy_n = (usize)out_cap;
+    }
+    if out_payload != (u8*)0 {
+        let i: usize = 0;
+        while i < copy_n {
+            let b: u8 = input[pos + i];
+            if masked {
+                b = b ^ mkey[i & 3];
+            }
+            out_payload[i] = b;
+            i = i + 1;
+        }
+    }
+    if out_opcode != (u8*)0 {
+        *out_opcode = opcode;
+    }
+    if out_plen != (u16*)0 {
+        *out_plen = (u16)copy_n;
+    }
+    return (i32)(pos + plen);
+}
+
+// ===========================================================================
+// Internal Transport & Handshake Helpers
+// ===========================================================================
+
+fn ws_drop_session() {
+    if g_ws_sock >= 0 {
+        zen_tcp_close(g_ws_sock);
+        g_ws_sock = -1;
+    }
+    g_ws_connected = false;
+}
+
+// Read exact bytes from TCP stream.
+// Returns 1 on success, -2 on idle timeout (if allow_idle and got==0), 0 on clean EOF, -1 on error.
+fn ws_read_exact(dst: u8*, need: usize, timeout_ms: u32, allow_idle: bool) -> i32 {
+    let got: usize = 0;
+    let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
+    while got < need {
+        let now: u32 = rtos::rtos_get_tick();
+        let rem: u32 = 0;
+        if (i32)(deadline - now) > 0 {
+            rem = deadline - now;
+        } else if got > 0 || !allow_idle {
+            return -2;
+        }
+        let n: i32 = zen_tcp_recv(g_ws_sock, &dst[got], (u16)(need - got), rem);
+        if n == 0 {
+            ws_drop_session();
+            return 0; // Clean EOF
+        }
+        if n < 0 {
+            if zen_tcp_slot_state(g_ws_sock) == WS_TCP_CLOSED {
+                ws_drop_session();
+                return -1;
+            }
+            if got == 0 && allow_idle {
+                return -2; // Idle timeout
+            }
+            return -2;
+        }
+        got = got + (usize)n;
+    }
+    return 1;
+}
+
+// Case-insensitively find header value in HTTP response buffer and verify exact match
+fn ws_verify_accept_header(hdrs: u8*, hlen: usize, expected: char*) -> bool {
+    // 1. Check status line starts with "HTTP/1.1 101" (or "HTTP/1.0 101")
+    if hlen < 12 || hdrs[0] != (u8)'H' || hdrs[1] != (u8)'T' ||
+       hdrs[2] != (u8)'T' || hdrs[3] != (u8)'P' ||
+       hdrs[9] != (u8)'1' || hdrs[10] != (u8)'0' || hdrs[11] != (u8)'1' {
+        return false;
+    }
+
+    // 2. Scan lines for "sec-websocket-accept:"
+    let needle: char* = "sec-websocket-accept:";
+    let nlen: usize = 21;
+    let i: usize = 0;
+    while i + nlen < hlen {
+        let match_hdr: bool = true;
+        let k: usize = 0;
+        while k < nlen {
+            if ws_tolower(hdrs[i + k]) != (u8)needle[k] {
+                match_hdr = false;
+                break;
+            }
+            k = k + 1;
+        }
+        if match_hdr {
+            let v: usize = i + nlen;
+            while v < hlen && (hdrs[v] == (u8)' ' || hdrs[v] == (u8)'\t') {
+                v = v + 1;
+            }
+            let j: usize = 0;
+            while expected[j] != '\0' {
+                if v + j >= hlen || hdrs[v + j] != (u8)expected[j] {
+                    return false;
+                }
+                j = j + 1;
+            }
+            // Must terminate with CR, LF, or whitespace
+            if v + j < hlen && hdrs[v + j] != (u8)'\r' && hdrs[v + j] != (u8)'\n' && hdrs[v + j] != (u8)' ' {
+                return false;
+            }
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ===========================================================================
+// Public High-Level RFC 6455 WebSocket Client API
+// ===========================================================================
+
+@used
+fn zen_ws_connect(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32 {
+    if host == (char*)0 || host[0] == '\0' {
+        return -1;
+    }
+    if g_ws_connected || g_ws_sock >= 0 {
+        zen_ws_close();
+    }
+
+    let ip: u32 = 0;
+    if !zen_dns_resolve(host, &ip, timeout_ms) {
+        return -2; // DNS failed
+    }
+
+    let use_port: u16 = port;
+    if use_port == 0 {
+        use_port = (u16)80;
+    }
+    let use_path: char* = path;
+    if use_path == (char*)0 || use_path[0] == '\0' {
+        use_path = "/";
+    }
+
+    let slot: i32 = zen_tcp_connect(ip, use_port, timeout_ms);
+    if slot < 0 {
+        return -3; // TCP connect failed
+    }
+
+    g_ws_sock   = slot;
+    g_ws_port   = use_port;
+    g_ws_tx_cnt = 0;
+    g_ws_rx_cnt = 0;
+    ws_copy_str(&g_ws_host[0], 64, host);
+    ws_copy_str(&g_ws_path[0], 64, use_path);
+
+    // Generate 16-byte random nonce -> 24-char Base64 Sec-WebSocket-Key
+    let nonce: u8[16];
+    ws_next_rand_bytes(&nonce[0], 16);
+    let sec_key: char[32];
+    let _klen: usize = zen_base64_encode(&nonce[0], 16, &sec_key[0], 32);
+
+    let expected_accept: char[32];
+    if !zen_ws_compute_accept(&sec_key[0], &expected_accept[0], 32) {
+        ws_drop_session();
+        return -4;
+    }
+
+    // Build HTTP/1.1 Upgrade request
+    let pos: usize = 0;
+    pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, "GET ");
+    pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, use_path);
+    pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, " HTTP/1.1\r\nHost: ");
+    pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, host);
+    if use_port != 80 {
+        pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, ":");
+        pos = ws_append_u16(&g_ws_tx_buf[0], pos, WS_TX_CAP, use_port);
+    }
+    pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP,
+                        "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+    pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, &sec_key[0]);
+    pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP,
+                        "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+
+    if zen_tcp_send(g_ws_sock, &g_ws_tx_buf[0], (u16)pos, timeout_ms) < 0 {
+        ws_drop_session();
+        return -5;
+    }
+
+    // Read HTTP response headers 1 byte at a time until "\r\n\r\n" so any
+    // immediately following WebSocket frames stay intact in ZenTCP's RX ring.
+    let hlen: usize = 0;
+    let found_end: bool = false;
+    let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
+    while hlen + 1 < WS_HDR_CAP {
+        let now: u32 = rtos::rtos_get_tick();
+        if (i32)(deadline - now) <= 0 {
+            break;
+        }
+        let b: u8 = 0;
+        let rc: i32 = ws_read_exact(&b, 1, deadline - now, false);
+        if rc <= 0 {
+            break;
+        }
+        g_ws_hdr_buf[hlen] = b;
+        hlen = hlen + 1;
+        if hlen >= 4 &&
+           g_ws_hdr_buf[hlen - 4] == (u8)'\r' &&
+           g_ws_hdr_buf[hlen - 3] == (u8)'\n' &&
+           g_ws_hdr_buf[hlen - 2] == (u8)'\r' &&
+           g_ws_hdr_buf[hlen - 1] == (u8)'\n' {
+            found_end = true;
+            break;
+        }
+    }
+
+    if !found_end || !ws_verify_accept_header(&g_ws_hdr_buf[0], hlen, &expected_accept[0]) {
+        ws_drop_session();
+        return -6; // Handshake / Sec-WebSocket-Accept verification failed
+    }
+
+    g_ws_connected = true;
+    return 0;
+}
+
+@used
+fn zen_ws_send(opcode: u8, data: u8*, len: u16, timeout_ms: u32) -> i32 {
+    if !g_ws_connected || g_ws_sock < 0 {
+        return -1;
+    }
+    let mkey: u8[4];
+    ws_next_rand_bytes(&mkey[0], 4);
+    let flen: usize = zen_ws_build_frame(&g_ws_tx_buf[0], WS_TX_CAP, opcode, data, len, &mkey[0]);
+    if flen == 0 {
+        return -2;
+    }
+    if zen_tcp_send(g_ws_sock, &g_ws_tx_buf[0], (u16)flen, timeout_ms) < 0 {
+        ws_drop_session();
+        return -3;
+    }
+    g_ws_tx_cnt = g_ws_tx_cnt + 1;
+    return (i32)len;
+}
+
+@used
+fn zen_ws_send_text(text: char*, timeout_ms: u32) -> i32 {
+    if text == (char*)0 {
+        return -1;
+    }
+    return zen_ws_send(WS_OP_TEXT, (u8*)text, (u16)ws_strlen(text), timeout_ms);
+}
+
+@used
+fn zen_ws_send_bin(data: u8*, len: u16, timeout_ms: u32) -> i32 {
+    return zen_ws_send(WS_OP_BIN, data, len, timeout_ms);
+}
+
+@used
+fn zen_ws_ping(data: u8*, len: u16, timeout_ms: u32) -> i32 {
+    if len > 125 {
+        return -1;
+    }
+    return zen_ws_send(WS_OP_PING, data, len, timeout_ms);
+}
+
+@used
+fn zen_ws_recv(out_opcode: u8*, buf: u8*, cap: u16, timeout_ms: u32) -> i32 {
+    if !g_ws_connected || g_ws_sock < 0 {
+        return -1;
+    }
+    let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
+    while true {
+        let now: u32 = rtos::rtos_get_tick();
+        if (i32)(deadline - now) <= 0 {
+            return -2; // Timeout
+        }
+
+        let hdr2: u8[2];
+        let rc: i32 = ws_read_exact(&hdr2[0], 2, deadline - now, true);
+        if rc <= 0 {
+            return rc; // 0=EOF, -2=timeout, -1=error
+        }
+
+        let opcode: u8 = hdr2[0] & (u8)0x0F;
+        let masked: bool = (hdr2[1] & (u8)0x80) != 0;
+        let len7: u8 = hdr2[1] & (u8)0x7F;
+        let plen: usize = (usize)len7;
+
+        if len7 == 126 {
+            let ext2: u8[2];
+            if ws_read_exact(&ext2[0], 2, 1000, false) <= 0 {
+                return -1;
+            }
+            plen = ((usize)ext2[0] << 8) | (usize)ext2[1];
+        } else if len7 == 127 {
+            let ext8: u8[8];
+            if ws_read_exact(&ext8[0], 8, 1000, false) <= 0 {
+                return -1;
+            }
+            if ext8[0] != 0 || ext8[1] != 0 || ext8[2] != 0 || ext8[3] != 0 ||
+               ext8[4] != 0 || ext8[5] != 0 {
+                ws_drop_session();
+                return -1;
+            }
+            plen = ((usize)ext8[6] << 8) | (usize)ext8[7];
+        }
+
+        let mkey: u8[4];
+        mkey[0] = (u8)0; mkey[1] = (u8)0; mkey[2] = (u8)0; mkey[3] = (u8)0;
+        if masked {
+            if ws_read_exact(&mkey[0], 4, 1000, false) <= 0 {
+                return -1;
+            }
+        }
+
+        // Control frames (Ping / Pong / Close)
+        if opcode == WS_OP_PING || opcode == WS_OP_PONG || opcode == WS_OP_CLOSE {
+            let clen: usize = plen;
+            if clen > 125 {
+                clen = 125;
+            }
+            if clen > 0 {
+                if ws_read_exact(&g_ws_ctrl_buf[0], clen, 1000, false) <= 0 {
+                    return -1;
+                }
+                if masked {
+                    let k: usize = 0;
+                    while k < clen {
+                        g_ws_ctrl_buf[k] = g_ws_ctrl_buf[k] ^ mkey[k & 3];
+                        k = k + 1;
+                    }
+                }
+            }
+            g_ws_rx_cnt = g_ws_rx_cnt + 1;
+            if opcode == WS_OP_PING {
+                // Automatically reply with masked Pong echoing ping payload
+                let _rc: i32 = zen_ws_send(WS_OP_PONG, &g_ws_ctrl_buf[0], (u16)clen, 1000);
+                continue;
+            }
+            if opcode == WS_OP_PONG {
+                continue;
+            }
+            // WS_OP_CLOSE: send Close echo and drop TCP socket
+            let _rc: i32 = zen_ws_send(WS_OP_CLOSE, &g_ws_ctrl_buf[0], (u16)clen, 500);
+            ws_drop_session();
+            if out_opcode != (u8*)0 {
+                *out_opcode = WS_OP_CLOSE;
+            }
+            return 0;
+        }
+
+        // Data frame (Text / Binary / Continuation)
+        let copy_n: usize = plen;
+        if copy_n > (usize)cap {
+            copy_n = (usize)cap;
+        }
+        if copy_n > 0 && buf != (u8*)0 {
+            if ws_read_exact(buf, copy_n, 2000, false) <= 0 {
+                return -1;
+            }
+            if masked {
+                let i: usize = 0;
+                while i < copy_n {
+                    buf[i] = buf[i] ^ mkey[i & 3];
+                    i = i + 1;
+                }
+            }
+        }
+        // Drain any excess payload bytes beyond caller's buffer cap
+        let rem_drain: usize = plen - copy_n;
+        while rem_drain > 0 {
+            let chunk: usize = rem_drain;
+            if chunk > 128 {
+                chunk = 128;
+            }
+            if ws_read_exact(&g_ws_ctrl_buf[0], chunk, 1000, false) <= 0 {
+                return -1;
+            }
+            rem_drain = rem_drain - chunk;
+        }
+
+        g_ws_rx_cnt = g_ws_rx_cnt + 1;
+        if out_opcode != (u8*)0 {
+            *out_opcode = opcode;
+        }
+        return (i32)copy_n;
+    }
+    return -2;
+}
+
+@used
+fn zen_ws_close() {
+    if g_ws_connected && g_ws_sock >= 0 {
+        let code: u8[2];
+        code[0] = (u8)0x03;
+        code[1] = (u8)0xE8; // 1000 = Normal Closure
+        let _rc: i32 = zen_ws_send(WS_OP_CLOSE, &code[0], (u16)2, 500);
+    }
+    ws_drop_session();
+}
+
+// ===========================================================================
+// Session Status Helpers
+// ===========================================================================
+
+@used
+fn zen_ws_is_connected() -> bool {
+    return g_ws_connected && g_ws_sock >= 0 &&
+           zen_tcp_slot_state(g_ws_sock) != WS_TCP_CLOSED;
+}
+
+@used
+fn zen_ws_get_host() -> char* {
+    return &g_ws_host[0];
+}
+
+@used
+fn zen_ws_get_port() -> u16 {
+    return g_ws_port;
+}
+
+@used
+fn zen_ws_get_path() -> char* {
+    return &g_ws_path[0];
+}
+
+@used
+fn zen_ws_get_tx_count() -> u32 {
+    return g_ws_tx_cnt;
+}
+
+@used
+fn zen_ws_get_rx_count() -> u32 {
+    return g_ws_rx_cnt;
+}

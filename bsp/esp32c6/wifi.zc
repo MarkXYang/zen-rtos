@@ -112,6 +112,19 @@ extern fn zen_mqtt_get_keepalive() -> u16;
 extern fn zen_mqtt_get_tx_count() -> u32;
 extern fn zen_mqtt_get_rx_count() -> u32;
 
+// ZenWS Phase 6.2 RFC 6455 WebSocket Client API (net/zen_ws.zc)
+extern fn zen_ws_connect(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32;
+extern fn zen_ws_send_text(text: char*, timeout_ms: u32) -> i32;
+extern fn zen_ws_ping(data: u8*, len: u16, timeout_ms: u32) -> i32;
+extern fn zen_ws_recv(out_opcode: u8*, buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_ws_close();
+extern fn zen_ws_is_connected() -> bool;
+extern fn zen_ws_get_host() -> char*;
+extern fn zen_ws_get_port() -> u16;
+extern fn zen_ws_get_path() -> char*;
+extern fn zen_ws_get_tx_count() -> u32;
+extern fn zen_ws_get_rx_count() -> u32;
+
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
 
@@ -1220,9 +1233,175 @@ fn cmd_mqtt(cmd: char*) {
     bsp_uart_puts("Usage: mqtt [connect <broker> [port] [cid] [user] [pass] | pub <topic> <msg> [qos] | sub <topic> [sec] | unsub <topic> | ping | status | disconnect]\n");
 }
 
+fn cmd_ws(cmd: char*) {
+    if wifi_starts_with(cmd, "ws status") || cmd[2] == '\0' {
+        if zen_ws_is_connected() {
+            bsp_uart_puts("[ws] Connected: ws://");
+            bsp_uart_puts(zen_ws_get_host());
+            bsp_uart_putc(':');
+            bsp_uart_putdec((u32)zen_ws_get_port());
+            bsp_uart_puts(zen_ws_get_path());
+            bsp_uart_puts(" (tx=");
+            bsp_uart_putdec(zen_ws_get_tx_count());
+            bsp_uart_puts(", rx=");
+            bsp_uart_putdec(zen_ws_get_rx_count());
+            bsp_uart_puts(")\n");
+        } else {
+            bsp_uart_puts("[ws] Disconnected.\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ws close") {
+        zen_ws_close();
+        bsp_uart_puts("[ws] Closed.\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "ws connect ") {
+        if !zen_net_is_up() {
+            bsp_uart_puts("Network interface is DOWN.\n");
+            return;
+        }
+        let arg: char* = &cmd[11];
+        let host: char[64];
+        if wifi_copy_token(arg, &host[0], 64) == 0 {
+            bsp_uart_puts("Usage: ws connect <host> [port] [path]\n");
+            return;
+        }
+        let port: u32 = 80;
+        let path: char[64];
+        path[0] = '/';
+        path[1] = '\0';
+
+        let p2: char* = wifi_skip_token(arg);
+        if p2[0] != '\0' {
+            let parsed: u32 = 0;
+            if wifi_parse_u32(p2, &parsed) && parsed > 0 && parsed <= 65535 {
+                port = parsed;
+                let p3: char* = wifi_skip_token(p2);
+                if p3[0] != '\0' {
+                    let _l3: u32 = wifi_copy_token(p3, &path[0], 64);
+                }
+            } else {
+                let _l2: u32 = wifi_copy_token(p2, &path[0], 64);
+            }
+        }
+
+        let rc: i32 = zen_ws_connect(&host[0], (u16)port, &path[0], 4000);
+        if rc == 0 {
+            bsp_uart_puts("[ws] Connected to ws://");
+            bsp_uart_puts(&host[0]);
+            bsp_uart_putc(':');
+            bsp_uart_putdec(port);
+            bsp_uart_puts(&path[0]);
+            bsp_uart_puts(" (HTTP 101 verified)\n");
+        } else {
+            bsp_uart_puts("[ws] Connect failed (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ws send ") {
+        if !zen_ws_is_connected() {
+            bsp_uart_puts("[ws] Not connected (run 'ws connect <host> [port] [path]' first).\n");
+            return;
+        }
+        let msg: char* = &cmd[8];
+        if msg[0] == '\0' {
+            bsp_uart_puts("Usage: ws send <message>\n");
+            return;
+        }
+        let n: i32 = zen_ws_send_text(msg, 3000);
+        if n >= 0 {
+            bsp_uart_puts("[ws] Sent ");
+            bsp_uart_putdec((u32)n);
+            bsp_uart_puts("-byte text frame\n");
+        } else {
+            bsp_uart_puts("[ws] Send failed (err=");
+            wifi_put_i32(n);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ws ping") {
+        if !zen_ws_is_connected() {
+            bsp_uart_puts("[ws] Not connected.\n");
+            return;
+        }
+        let msg: char* = "zen";
+        if cmd[7] == ' ' && cmd[8] != '\0' {
+            msg = &cmd[8];
+        }
+        let mlen: u32 = 0;
+        while msg[mlen] != '\0' && mlen < 120 {
+            mlen = mlen + 1;
+        }
+        if zen_ws_ping((u8*)msg, (u16)mlen, 2000) >= 0 {
+            bsp_uart_puts("[ws] Sent Ping frame.\n");
+        } else {
+            bsp_uart_puts("[ws] Ping send failed.\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ws recv") {
+        if !zen_ws_is_connected() {
+            bsp_uart_puts("[ws] Not connected.\n");
+            return;
+        }
+        let timeout_s: u32 = 5;
+        if cmd[7] == ' ' {
+            let parsed: u32 = 0;
+            if wifi_parse_u32(&cmd[8], &parsed) && parsed > 0 && parsed <= 60 {
+                timeout_s = parsed;
+            }
+        }
+        let op: u8 = 0;
+        let n: i32 = zen_ws_recv(&op, &g_http_rx_buf[0], (u16)1023, timeout_s * 1000);
+        if n == -2 {
+            bsp_uart_puts("[ws] Receive timed out.\n");
+            return;
+        }
+        if n < 0 {
+            bsp_uart_puts("[ws] Receive error (connection lost).\n");
+            return;
+        }
+        if n == 0 && op == 8 {
+            bsp_uart_puts("[ws] Peer closed WebSocket connection.\n");
+            return;
+        }
+        if op == 1 {
+            bsp_uart_puts("[ws] Text (");
+        } else {
+            bsp_uart_puts("[ws] Binary (");
+        }
+        bsp_uart_putdec((u32)n);
+        bsp_uart_puts(" B): ");
+        let i: i32 = 0;
+        while i < n {
+            let ch: u8 = g_http_rx_buf[i];
+            if ch >= 32 && ch <= 126 {
+                bsp_uart_putc((char)ch);
+            } else {
+                bsp_uart_putc('.');
+            }
+            if (i & 63) == 63 {
+                rtos::rtos_delay(2);
+            }
+            i = i + 1;
+        }
+        bsp_uart_puts("\n");
+        return;
+    }
+    bsp_uart_puts("Usage: ws [connect <host> [port] [path] | send <msg> | recv [sec] | ping [msg] | status | close]\n");
+}
+
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell
 @used
 fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if wifi_starts_with(cmd, "ws") && (cmd[2] == '\0' || cmd[2] == ' ') {
+        cmd_ws(cmd);
+        return true;
+    }
     if wifi_starts_with(cmd, "mqtt") && (cmd[4] == '\0' || cmd[4] == ' ') {
         cmd_mqtt(cmd);
         return true;

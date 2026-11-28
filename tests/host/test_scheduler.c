@@ -9,6 +9,7 @@
 #include "zen_tcp.h"
 #include "zen_net6.h"
 #include "zen_mqtt.h"
+#include "zen_ws.h"
 
 void bsp_uart_puts(const char *s) { (void)s; }
 
@@ -1120,6 +1121,163 @@ static void test_zen_mqtt_v311(void) {
     printf("          MQTT v3.1.1 codec, wildcards, QoS 0/1, SUB/PUBACK & PING verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 20: ZenWS Phase 6.2 (RFC 6455 Accept Vector, Masking & Loopback Echo)
+// -------------------------------------------------------------------------
+static uint32_t g_mock_ws_srv_seq = 0x70000001U;
+static int      g_mock_ws_upgraded = 0;
+static int      g_mock_ws_pong_seen = 0;
+
+static int32_t mock_ws_server_tx(const uint8_t *frame, uint16_t len) {
+    mock_eth_tx(frame, len);
+    if (len < 14 + 20 + 20 || frame[12] != 0x08 || frame[13] != 0x00 || frame[23] != 6) {
+        return 0;
+    }
+    const uint8_t *tcp = frame + 34;
+    uint16_t cli_port = (uint16_t)((tcp[0] << 8) | tcp[1]);
+    uint16_t srv_port = (uint16_t)((tcp[2] << 8) | tcp[3]);
+    uint32_t cli_seq  = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) |
+                        ((uint32_t)tcp[6] << 8)  | tcp[7];
+    uint8_t  flags    = tcp[13];
+    size_t   hdr_len  = (size_t)((tcp[12] >> 4) & 0x0FU) * 4U;
+    size_t   ip_len   = (size_t)((frame[16] << 8) | frame[17]);
+    size_t   dlen     = (ip_len > 20U + hdr_len) ? (ip_len - 20U - hdr_len) : 0U;
+
+    static const uint8_t sta_mac[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+
+    if ((flags & 0x02U) && !(flags & 0x10U)) {
+        g_mock_ws_srv_seq = 0x70000001U;
+        g_mock_ws_upgraded = 0;
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, 0x70000000U, cli_seq + 1U, 0x12U, NULL, 0);
+        return 0;
+    }
+    if (dlen == 0) {
+        return 0;
+    }
+
+    const uint8_t *data = tcp + hdr_len;
+    if (!g_mock_ws_upgraded) {
+        // Parse Sec-WebSocket-Key from HTTP Upgrade request and respond with HTTP 101
+        const char *key_hdr = strstr((const char *)data, "Sec-WebSocket-Key: ");
+        assert(key_hdr != NULL);
+        char sec_key[32];
+        memcpy(sec_key, key_hdr + 19, 24);
+        sec_key[24] = '\0';
+        char accept[32];
+        assert(zen_ws_compute_accept(sec_key, accept, sizeof(accept)));
+
+        char resp[192];
+        int rlen = snprintf(resp, sizeof(resp),
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            "Sec-WebSocket-Accept: %s\r\n\r\n", accept);
+        g_mock_ws_upgraded = 1;
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_mock_ws_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x18U, (const uint8_t *)resp, (uint16_t)rlen);
+        g_mock_ws_srv_seq += (uint32_t)rlen;
+        return 0;
+    }
+
+    // Parse client masked WebSocket frame
+    uint8_t op = 0;
+    uint8_t plain[128];
+    uint16_t plen = 0;
+    int32_t consumed = zen_ws_parse_frame(data, dlen, &op, plain, sizeof(plain), &plen);
+    assert(consumed > 0);
+    assert((data[1] & 0x80U) != 0); // RFC 6455 §5.3: client->server frames MUST be masked
+
+    if (op == ZEN_WS_OP_TEXT) {
+        // Reply with a server Ping ("hi") followed by unmasked Text echo
+        uint8_t out[160];
+        size_t pos = 0;
+        out[pos++] = 0x89; out[pos++] = 2; out[pos++] = 'h'; out[pos++] = 'i';
+        out[pos++] = 0x81; out[pos++] = (uint8_t)plen;
+        memcpy(out + pos, plain, plen);
+        pos += plen;
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_mock_ws_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x18U, out, (uint16_t)pos);
+        g_mock_ws_srv_seq += (uint32_t)pos;
+    } else if (op == ZEN_WS_OP_PONG) {
+        if (plen == 2 && memcmp(plain, "hi", 2) == 0) {
+            g_mock_ws_pong_seen++;
+        }
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_mock_ws_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x10U, NULL, 0);
+    } else if (op == ZEN_WS_OP_CLOSE) {
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_mock_ws_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x11U, NULL, 0);
+    }
+    return 0;
+}
+
+static void test_zen_ws_rfc6455(void) {
+    printf("[TEST 20] Verifying ZenWS RFC 6455 Accept vector, masking & loopback echo...\n");
+
+    // 1. Official RFC 6455 §4.2.2 Sec-WebSocket-Accept test vector
+    char accept[32];
+    assert(zen_ws_compute_accept("dGhlIHNhbXBsZSBub25jZQ==", accept, sizeof(accept)));
+    assert(strcmp(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0);
+
+    // 2. Masked frame encode & decode round-trip (7-bit & 16-bit extended length)
+    uint8_t mkey[4] = { 0x37, 0xFA, 0x21, 0x3D };
+    uint8_t wire[256], decoded[256];
+    uint8_t op = 0;
+    uint16_t dlen = 0;
+
+    size_t f1 = zen_ws_build_frame(wire, sizeof(wire), ZEN_WS_OP_TEXT, (const uint8_t *)"Hello", 5, mkey);
+    assert(f1 == 2 + 4 + 5 && wire[0] == 0x81 && wire[1] == 0x85);
+    assert(zen_ws_parse_frame(wire, f1, &op, decoded, sizeof(decoded), &dlen) == (int32_t)f1);
+    assert(op == ZEN_WS_OP_TEXT && dlen == 5 && memcmp(decoded, "Hello", 5) == 0);
+
+    uint8_t big_in[200];
+    for (size_t i = 0; i < sizeof(big_in); i++) big_in[i] = (uint8_t)(i & 0xFFU);
+    size_t f2 = zen_ws_build_frame(wire, sizeof(wire), ZEN_WS_OP_BIN, big_in, 200, mkey);
+    assert(f2 == 4 + 4 + 200 && wire[0] == 0x82 && wire[1] == (0x80 | 126));
+    assert(zen_ws_parse_frame(wire, f2, &op, decoded, sizeof(decoded), &dlen) == (int32_t)f2);
+    assert(op == ZEN_WS_OP_BIN && dlen == 200 && memcmp(decoded, big_in, 200) == 0);
+
+    // 3. End-to-end WebSocket session over ZenTCP loopback mock server
+    static const uint8_t sta_mac[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+    zen_net_init(sta_mac, (void *)mock_ws_server_tx);
+    zen_net_set_static(0xC0A8018EU, 0xFFFFFF00U, 0xC0A80101U, 0xC0A80101U);
+    zen_net_set_link(true);
+
+    // Seed ARP cache for 192.168.1.1
+    uint8_t arp_rep[42];
+    memset(arp_rep, 0, sizeof(arp_rep));
+    memcpy(arp_rep + 0, sta_mac, 6);
+    memcpy(arp_rep + 6, gw_mac, 6);
+    arp_rep[12] = 0x08; arp_rep[13] = 0x06;
+    arp_rep[15] = 1; arp_rep[16] = 0x08; arp_rep[18] = 6; arp_rep[19] = 4; arp_rep[21] = 2;
+    memcpy(arp_rep + 22, gw_mac, 6);
+    arp_rep[28] = 192; arp_rep[29] = 168; arp_rep[30] = 1; arp_rep[31] = 1;
+    zen_net_rx_frame(arp_rep, sizeof(arp_rep));
+
+    g_mock_ws_pong_seen = 0;
+    assert(zen_ws_connect("192.168.1.1", 80, "/ws", 200) == 0);
+    assert(zen_ws_is_connected());
+    assert(zen_ws_send_text("Hello-ZenWS!", 200) == 12);
+
+    uint8_t rx_buf[64];
+    int32_t rn = zen_ws_recv(&op, rx_buf, sizeof(rx_buf) - 1, 200);
+    assert(rn == 12 && op == ZEN_WS_OP_TEXT);
+    rx_buf[rn] = '\0';
+    assert(strcmp((char *)rx_buf, "Hello-ZenWS!") == 0);
+    assert(g_mock_ws_pong_seen == 1); // Auto-Pong verified!
+    zen_ws_close();
+    assert(!zen_ws_is_connected());
+
+    printf("          RFC 6455 Accept vector, masked framing, auto-Pong & echo verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -1144,9 +1302,10 @@ int main(void) {
     test_zen_tcp_and_http();
     test_zen_net6_ipv6_slaac_ndp_and_ping6();
     test_zen_mqtt_v311();
+    test_zen_ws_rfc6455();
 
     printf("====================================================\n");
-    printf("  ALL 19 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 20 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }

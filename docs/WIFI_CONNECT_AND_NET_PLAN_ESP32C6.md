@@ -176,7 +176,7 @@ Add full dual-stack IPv6 support in pure **Zen-C** (`net/zen_net6.zc` + `net/inc
 
 ---
 
-### Phase 6: Native MQTT v3.1.1 & RFC 6455 WebSocket Clients (`net/zen_mqtt.zc` & `net/zen_ws.zc`)
+### Phase 6: Native MQTT v3.1.1 & RFC 6455 WebSocket Clients (`net/zen_mqtt.zc` & `net/zen_ws.zc`) — Completed (Zen-C)
 
 Build lightweight, zero-dependency **MQTT v3.1.1** and **WebSocket (RFC 6455)** client stacks in pure **Zen-C** directly atop `net/zen_tcp.zc`, `net/net_utils.zc` (DNS), and `bsp/esp32c6/wpa2_crypto.zc` (`SHA-1`):
 
