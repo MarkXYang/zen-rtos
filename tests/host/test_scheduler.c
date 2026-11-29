@@ -11,8 +11,12 @@
 #include "zen_mqtt.h"
 #include "zen_ws.h"
 #include "zen_mdns.h"
+#include "zen_httpd.h"
 
+static uint32_t g_test_led_toggles = 0;
 void bsp_uart_puts(const char *s) { (void)s; }
+void bsp_toggle_led(void) { g_test_led_toggles++; }
+uint32_t wifi_drv_free_heap(void) { return 184320U; }
 
 // Access internal kernel state for unit verification
 extern volatile tcb_t *current_tcb;
@@ -1374,6 +1378,132 @@ static void test_zen_mdns_rfc6762(void) {
     printf("          mDNS multicast MAC, TTL=255, A/DNS-SD replies & .local resolve verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 22: ZenHTTPD Phase 8 (TCP Passive LISTEN/ACCEPT, HTTP API & WS Server)
+// -------------------------------------------------------------------------
+static uint8_t  g_httpd_cap_buf[2048];
+static size_t   g_httpd_cap_len = 0;
+static uint32_t g_httpd_cli_seq = 0x20000001U;
+
+static int32_t mock_httpd_client_tx(const uint8_t *frame, uint16_t len) {
+    mock_eth_tx(frame, len);
+    if (len < 14 + 20 + 20 || frame[12] != 0x08 || frame[13] != 0x00 || frame[23] != 6) {
+        return 0;
+    }
+    const uint8_t *tcp = frame + 34;
+    uint16_t srv_port = (uint16_t)((tcp[0] << 8) | tcp[1]);
+    uint16_t cli_port = (uint16_t)((tcp[2] << 8) | tcp[3]);
+    uint32_t srv_seq  = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) |
+                        ((uint32_t)tcp[6] << 8)  | tcp[7];
+    uint8_t  flags    = tcp[13];
+    size_t   hdr_len  = (size_t)((tcp[12] >> 4) & 0x0FU) * 4U;
+    size_t   ip_len   = (size_t)((frame[16] << 8) | frame[17]);
+    size_t   dlen     = (ip_len > 20U + hdr_len) ? (ip_len - 20U - hdr_len) : 0U;
+
+    static const uint8_t sta_mac[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+
+    // Capture server TCP payload and ACK server segments so zen_tcp_send() completes synchronously
+    if (dlen > 0) {
+        size_t take = (g_httpd_cap_len + dlen < sizeof(g_httpd_cap_buf)) ? dlen : (sizeof(g_httpd_cap_buf) - 1 - g_httpd_cap_len);
+        memcpy(g_httpd_cap_buf + g_httpd_cap_len, tcp + hdr_len, take);
+        g_httpd_cap_len += take;
+        g_httpd_cap_buf[g_httpd_cap_len] = '\0';
+        // If server just sent an unmasked WS Text frame (0x81), reply with FIN+ACK to end WS loop cleanly
+        uint8_t ack_flags = (tcp[hdr_len] == 0x81U) ? 0x11U : 0x10U;
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        cli_port, srv_port, g_httpd_cli_seq, srv_seq + (uint32_t)dlen,
+                        ack_flags, NULL, 0);
+        if (ack_flags & 0x01U) {
+            g_httpd_cli_seq++;
+        }
+    }
+    return 0;
+}
+
+static int32_t open_mock_passive_conn(int32_t lslot, uint16_t cli_port, const char *req) {
+    static const uint8_t sta_mac[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+    g_httpd_cap_len = 0;
+    g_httpd_cap_buf[0] = '\0';
+    g_httpd_cli_seq = 0x20000000U;
+
+    // 1. Client SYN -> server replies SYN+ACK
+    inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                    cli_port, 80, g_httpd_cli_seq, 0, 0x02U, NULL, 0);
+    const uint8_t *sa = g_mock_tx_buf + 34;
+    assert((sa[13] & 0x12U) == 0x12U); // SYN+ACK
+    uint32_t srv_isn = ((uint32_t)sa[4] << 24) | ((uint32_t)sa[5] << 16) |
+                       ((uint32_t)sa[6] << 8)  | sa[7];
+    g_httpd_cli_seq++;
+
+    // 2. Client ACK piggybacking HTTP request
+    uint16_t rlen = (uint16_t)strlen(req);
+    inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                    cli_port, 80, g_httpd_cli_seq, srv_isn + 1U, 0x18U,
+                    (const uint8_t *)req, rlen);
+    g_httpd_cli_seq += rlen;
+
+    int32_t cslot = zen_tcp_accept(lslot, 50);
+    assert(cslot >= 0);
+    return cslot;
+}
+
+static void test_zen_httpd_and_ws_server(void) {
+    printf("[TEST 22] Verifying ZenTCP passive LISTEN/ACCEPT, HTTP API & WS server...\n");
+    static const uint8_t sta_mac[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+
+    zen_net_init(sta_mac, (void *)mock_httpd_client_tx);
+    zen_net_set_static(0xC0A8018EU, 0xFFFFFF00U, 0xC0A80101U, 0xC0A80101U);
+    zen_net_set_link(true);
+
+    // Seed ARP cache for 192.168.1.1
+    uint8_t arp_rep[42];
+    memset(arp_rep, 0, sizeof(arp_rep));
+    memcpy(arp_rep + 0, sta_mac, 6);
+    memcpy(arp_rep + 6, gw_mac, 6);
+    arp_rep[12] = 0x08; arp_rep[13] = 0x06;
+    arp_rep[15] = 1; arp_rep[16] = 0x08; arp_rep[18] = 6; arp_rep[19] = 4; arp_rep[21] = 2;
+    memcpy(arp_rep + 22, gw_mac, 6);
+    arp_rep[28] = 192; arp_rep[29] = 168; arp_rep[30] = 1; arp_rep[31] = 1;
+    zen_net_rx_frame(arp_rep, sizeof(arp_rep));
+
+    int32_t lslot = zen_tcp_listen(80);
+    assert(lslot >= 0 && zen_tcp_slot_state(lslot) == ZEN_TCP_LISTEN);
+
+    // 1. GET /api/status -> HTTP 200 JSON containing ZenRTOS & zenrtos.local
+    int32_t c1 = open_mock_passive_conn(lslot, 41001, "GET /api/status HTTP/1.1\r\nHost: zenrtos.local\r\n\r\n");
+    zen_httpd_handle_conn(c1);
+    assert(strstr((char *)g_httpd_cap_buf, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr((char *)g_httpd_cap_buf, "\"rtos\":\"ZenRTOS\"") != NULL);
+    assert(strstr((char *)g_httpd_cap_buf, "\"hostname\":\"zenrtos.local\"") != NULL);
+
+    // 2. POST /api/led -> toggles LED and returns JSON ok
+    g_test_led_toggles = 0;
+    int32_t c2 = open_mock_passive_conn(lslot, 41002, "POST /api/led HTTP/1.1\r\nHost: zenrtos.local\r\n\r\n");
+    zen_httpd_handle_conn(c2);
+    assert(g_test_led_toggles == 1);
+    assert(strstr((char *)g_httpd_cap_buf, "\"ok\":true") != NULL);
+
+    // 3. GET /ws -> HTTP 101 Switching Protocols + RFC 6455 Accept + initial JSON WS frame
+    int32_t c3 = open_mock_passive_conn(
+        lslot, 41003,
+        "GET /ws HTTP/1.1\r\nHost: zenrtos.local\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    zen_httpd_handle_conn(c3);
+    assert(strstr((char *)g_httpd_cap_buf, "HTTP/1.1 101 Switching Protocols") != NULL);
+    assert(strstr((char *)g_httpd_cap_buf, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != NULL);
+    const char *ws_start = strstr((char *)g_httpd_cap_buf, "\r\n\r\n");
+    assert(ws_start != NULL);
+    const uint8_t *ws_frame = (const uint8_t *)(ws_start + 4);
+    assert(ws_frame[0] == 0x81); // Unmasked server Text frame pushed after 101!
+    assert(zen_httpd_get_ws_count() >= 1);
+
+    zen_tcp_close(lslot);
+    printf("          TCP passive LISTEN/ACCEPT, /api/status, /api/led & /ws 101 verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -1400,9 +1530,10 @@ int main(void) {
     test_zen_mqtt_v311();
     test_zen_ws_rfc6455();
     test_zen_mdns_rfc6762();
+    test_zen_httpd_and_ws_server();
 
     printf("====================================================\n");
-    printf("  ALL 21 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 22 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }

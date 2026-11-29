@@ -14,7 +14,7 @@ extern fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
 
 // Constants
 def TCP_IP_PROTO: u8        = 6;
-def TCP_MAX_SOCKETS: u32    = 2;
+def TCP_MAX_SOCKETS: u32    = 4;
 def TCP_RX_RING_CAP: usize  = 2048;
 def TCP_TX_SEG_MAX: usize   = 512;
 
@@ -23,6 +23,8 @@ def TCP_STATE_SYN_SENT: u32    = 1;
 def TCP_STATE_ESTABLISHED: u32 = 2;
 def TCP_STATE_FIN_WAIT: u32    = 3;
 def TCP_STATE_CLOSE_WAIT: u32  = 4;
+def TCP_STATE_LISTEN: u32      = 5;
+def TCP_STATE_SYN_RCVD: u32    = 6;
 
 def TCP_FLAG_FIN: u8        = 0x01;
 def TCP_FLAG_SYN: u8        = 0x02;
@@ -40,6 +42,8 @@ struct TcpSocket {
     rcv_nxt: u32;
     peer_fin: bool;
     rst_rcvd: bool;
+    listen_parent: i32;
+    accepted: bool;
     // Circular RX buffer
     rx_head: usize;
     rx_tail: usize;
@@ -57,7 +61,7 @@ struct TcpSocket {
 }
 
 let g_tcp_inited: bool = false;
-let g_tcp_socks: TcpSocket[2];
+let g_tcp_socks: TcpSocket[4];
 let g_tcp_ephemeral: u16 = 50000;
 let g_tcp_isn_seed: u32  = 0x13572468;
 let g_tcp_tx_buf: u8[560];
@@ -168,9 +172,11 @@ fn zen_tcp_init() {
         g_tcp_socks[i].rx_head    = 0;
         g_tcp_socks[i].rx_tail    = 0;
         g_tcp_socks[i].rx_count   = 0;
-        g_tcp_socks[i].rtx_active = false;
-        g_tcp_socks[i].peer_fin   = false;
-        g_tcp_socks[i].rst_rcvd   = false;
+        g_tcp_socks[i].rtx_active    = false;
+        g_tcp_socks[i].peer_fin      = false;
+        g_tcp_socks[i].rst_rcvd      = false;
+        g_tcp_socks[i].listen_parent = -1;
+        g_tcp_socks[i].accepted      = false;
         rtos::rtos_sem_init(&g_tcp_socks[i].ev_sem, 0, 1);
         i = i + 1;
     }
@@ -198,11 +204,12 @@ fn zen_tcp_rx_ip4(src_ip: u32, payload: u8*, len: usize) {
     let seg_data: u8* = &payload[data_off];
     let seg_dlen: usize = len - data_off;
 
-    // Locate matching socket
+    // Locate matching established/active socket first
     let idx: i32 = -1;
     let i: u32 = 0;
     while i < TCP_MAX_SOCKETS {
         if g_tcp_socks[i].state != TCP_STATE_CLOSED &&
+           g_tcp_socks[i].state != TCP_STATE_LISTEN &&
            g_tcp_socks[i].local_port == dst_port &&
            g_tcp_socks[i].remote_port == src_port &&
            g_tcp_socks[i].remote_ip == src_ip {
@@ -211,6 +218,62 @@ fn zen_tcp_rx_ip4(src_ip: u32, payload: u8*, len: usize) {
         }
         i = i + 1;
     }
+
+    // Passive open: handle incoming SYN on a LISTEN socket
+    if idx < 0 && (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0 {
+        let lslot: i32 = -1;
+        i = 0;
+        while i < TCP_MAX_SOCKETS {
+            if g_tcp_socks[i].state == TCP_STATE_LISTEN && g_tcp_socks[i].local_port == dst_port {
+                lslot = (i32)i;
+                break;
+            }
+            i = i + 1;
+        }
+        if lslot >= 0 {
+            let cslot: i32 = -1;
+            i = 0;
+            while i < TCP_MAX_SOCKETS {
+                if g_tcp_socks[i].state == TCP_STATE_CLOSED {
+                    cslot = (i32)i;
+                    break;
+                }
+                i = i + 1;
+            }
+            if cslot >= 0 {
+                let c: u32 = (u32)cslot;
+                g_tcp_isn_seed = g_tcp_isn_seed + 64000 + rtos::rtos_get_tick();
+                let isn: u32 = g_tcp_isn_seed;
+                g_tcp_socks[c].state         = TCP_STATE_SYN_RCVD;
+                g_tcp_socks[c].local_port    = dst_port;
+                g_tcp_socks[c].remote_port   = src_port;
+                g_tcp_socks[c].remote_ip     = src_ip;
+                g_tcp_socks[c].snd_una       = isn;
+                g_tcp_socks[c].snd_nxt       = isn + 1;
+                g_tcp_socks[c].rcv_nxt       = seg_seq + 1;
+                g_tcp_socks[c].peer_fin      = false;
+                g_tcp_socks[c].rst_rcvd      = false;
+                g_tcp_socks[c].listen_parent = lslot;
+                g_tcp_socks[c].accepted      = false;
+                g_tcp_socks[c].rx_head       = 0;
+                g_tcp_socks[c].rx_tail       = 0;
+                g_tcp_socks[c].rx_count      = 0;
+                g_tcp_socks[c].rtx_active    = true;
+                g_tcp_socks[c].rtx_flags     = TCP_FLAG_SYN | TCP_FLAG_ACK;
+                g_tcp_socks[c].rtx_seq       = isn;
+                g_tcp_socks[c].rtx_len       = (u16)0;
+                g_tcp_socks[c].rtx_last_ms   = rtos::rtos_get_tick();
+                g_tcp_socks[c].rtx_retries   = 0;
+                rtos::rtos_sem_init(&g_tcp_socks[c].ev_sem, 0, 1);
+                let _rc: i32 = tcp_send_segment(src_ip, dst_port, src_port,
+                                                isn, g_tcp_socks[c].rcv_nxt,
+                                                TCP_FLAG_SYN | TCP_FLAG_ACK, tcp_rx_window(c),
+                                                (u8*)0, (u16)0);
+                return;
+            }
+        }
+    }
+
     if idx < 0 {
         // Reply RST for non-RST traffic to closed ports
         if (flags & TCP_FLAG_RST) == 0 {
@@ -246,6 +309,25 @@ fn zen_tcp_rx_ip4(src_ip: u32, payload: u8*, len: usize) {
             rtos::rtos_sem_signal(&g_tcp_socks[s].ev_sem);
         }
         return;
+    }
+
+    // 1b. SYN_RCVD -> expecting final ACK of passive 3-way handshake
+    if g_tcp_socks[s].state == TCP_STATE_SYN_RCVD {
+        if (flags & TCP_FLAG_ACK) != 0 && seg_ack == g_tcp_socks[s].snd_nxt {
+            g_tcp_socks[s].snd_una    = seg_ack;
+            g_tcp_socks[s].rtx_active = false;
+            g_tcp_socks[s].state      = TCP_STATE_ESTABLISHED;
+            let parent: i32 = g_tcp_socks[s].listen_parent;
+            if parent >= 0 && (u32)parent < TCP_MAX_SOCKETS {
+                rtos::rtos_sem_signal(&g_tcp_socks[parent].ev_sem);
+            }
+            if seg_dlen == 0 && (flags & TCP_FLAG_FIN) == 0 {
+                return;
+            }
+            // Fall through if peer piggybacked data/FIN on the ACK
+        } else {
+            return;
+        }
     }
 
     // 2. ESTABLISHED / FIN_WAIT / CLOSE_WAIT
@@ -523,8 +605,70 @@ fn zen_tcp_close(slot: i32) {
         );
         let _ok: bool = rtos::rtos_sem_wait(&g_tcp_socks[s].ev_sem, 200);
     }
-    g_tcp_socks[s].rtx_active = false;
-    g_tcp_socks[s].state      = TCP_STATE_CLOSED;
+    g_tcp_socks[s].rtx_active    = false;
+    g_tcp_socks[s].state         = TCP_STATE_CLOSED;
+    g_tcp_socks[s].listen_parent = -1;
+    g_tcp_socks[s].accepted      = false;
+    rtos::rtos_sem_signal(&g_tcp_socks[s].ev_sem);
+}
+
+@used
+fn zen_tcp_listen(local_port: u16) -> i32 {
+    if !g_tcp_inited || local_port == 0 {
+        return -1;
+    }
+    let slot: i32 = -1;
+    let i: u32 = 0;
+    while i < TCP_MAX_SOCKETS {
+        if g_tcp_socks[i].state == TCP_STATE_CLOSED {
+            slot = (i32)i;
+            break;
+        }
+        i = i + 1;
+    }
+    if slot < 0 {
+        return -1;
+    }
+    let s: u32 = (u32)slot;
+    g_tcp_socks[s].state         = TCP_STATE_LISTEN;
+    g_tcp_socks[s].local_port    = local_port;
+    g_tcp_socks[s].remote_port   = (u16)0;
+    g_tcp_socks[s].remote_ip     = 0;
+    g_tcp_socks[s].rtx_active    = false;
+    g_tcp_socks[s].peer_fin      = false;
+    g_tcp_socks[s].rst_rcvd      = false;
+    g_tcp_socks[s].listen_parent = -1;
+    g_tcp_socks[s].accepted      = false;
+    rtos::rtos_sem_init(&g_tcp_socks[s].ev_sem, 0, 1);
+    return slot;
+}
+
+@used
+fn zen_tcp_accept(listen_slot: i32, timeout_ms: u32) -> i32 {
+    if listen_slot < 0 || (u32)listen_slot >= TCP_MAX_SOCKETS {
+        return -1;
+    }
+    let ls: u32 = (u32)listen_slot;
+    let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
+    while g_tcp_socks[ls].state == TCP_STATE_LISTEN {
+        let i: u32 = 0;
+        while i < TCP_MAX_SOCKETS {
+            if (g_tcp_socks[i].state == TCP_STATE_ESTABLISHED ||
+                g_tcp_socks[i].state == TCP_STATE_CLOSE_WAIT) &&
+               g_tcp_socks[i].listen_parent == listen_slot &&
+               !g_tcp_socks[i].accepted {
+                g_tcp_socks[i].accepted = true;
+                return (i32)i;
+            }
+            i = i + 1;
+        }
+        let now: u32 = rtos::rtos_get_tick();
+        if (i32)(deadline - now) <= 0 {
+            return -1;
+        }
+        let _ok: bool = rtos::rtos_sem_wait(&g_tcp_socks[ls].ev_sem, deadline - now);
+    }
+    return -1;
 }
 
 @used

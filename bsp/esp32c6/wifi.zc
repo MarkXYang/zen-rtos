@@ -133,6 +133,14 @@ extern fn zen_mdns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
 extern fn zen_mdns_get_rx_queries() -> u32;
 extern fn zen_mdns_get_tx_responses() -> u32;
 
+// ZenHTTPD Phase 8 Embedded HTTP/1.1 & WebSocket Server API (net/zen_httpd.zc)
+extern fn zen_httpd_start(port: u16) -> i32;
+extern fn zen_httpd_stop();
+extern fn zen_httpd_is_running() -> bool;
+extern fn zen_httpd_get_port() -> u16;
+extern fn zen_httpd_get_req_count() -> u32;
+extern fn zen_httpd_get_ws_count() -> u32;
+
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
 
@@ -1470,9 +1478,67 @@ fn cmd_mdns(cmd: char*) {
     bsp_uart_puts("Usage: mdns [status | hostname <name> | resolve <name.local> | announce]\n");
 }
 
+fn cmd_httpd(cmd: char*) {
+    if wifi_starts_with(cmd, "httpd status") || cmd[5] == '\0' {
+        if zen_httpd_is_running() {
+            bsp_uart_puts("[httpd] Running on http://");
+            bsp_uart_puts(zen_mdns_get_hostname());
+            if zen_httpd_get_port() != 80 {
+                bsp_uart_putc(':');
+                bsp_uart_putdec((u32)zen_httpd_get_port());
+            }
+            bsp_uart_puts("/ (http=");
+            bsp_uart_putdec(zen_httpd_get_req_count());
+            bsp_uart_puts(", ws=");
+            bsp_uart_putdec(zen_httpd_get_ws_count());
+            bsp_uart_puts(")\n");
+        } else {
+            bsp_uart_puts("[httpd] Stopped (run 'httpd start [port]').\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "httpd stop") {
+        zen_httpd_stop();
+        bsp_uart_puts("[httpd] Server stopped.\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "httpd start") {
+        let port: u32 = 80;
+        if cmd[11] == ' ' {
+            let parsed: u32 = 0;
+            if wifi_parse_u32(&cmd[12], &parsed) && parsed > 0 && parsed <= 65535 {
+                port = parsed;
+            }
+        }
+        if zen_httpd_start((u16)port) == 0 {
+            bsp_uart_puts("[httpd] Listening on http://");
+            bsp_uart_puts(zen_mdns_get_hostname());
+            if port != 80 {
+                bsp_uart_putc(':');
+                bsp_uart_putdec(port);
+            }
+            bsp_uart_puts("/ (and ws://");
+            bsp_uart_puts(zen_mdns_get_hostname());
+            if port != 80 {
+                bsp_uart_putc(':');
+                bsp_uart_putdec(port);
+            }
+            bsp_uart_puts("/ws)\n");
+        } else {
+            bsp_uart_puts("[httpd] Failed to start server (no free TCP listen slot).\n");
+        }
+        return;
+    }
+    bsp_uart_puts("Usage: httpd [start [port] | stop | status]\n");
+}
+
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell
 @used
 fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if wifi_starts_with(cmd, "httpd") && (cmd[5] == '\0' || cmd[5] == ' ') {
+        cmd_httpd(cmd);
+        return true;
+    }
     if wifi_starts_with(cmd, "mdns") && (cmd[4] == '\0' || cmd[4] == ' ') {
         cmd_mdns(cmd);
         return true;

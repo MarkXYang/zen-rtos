@@ -226,7 +226,7 @@ net/
 - **Transparent `.local` Resolution**: Hooked into `zen_dns_resolve()` and `zen_dns_resolve6()` with RFC 6762 §5.4 `QU` unicast-response support so `ping`, `http`, `mqtt`, and `ws` resolve LAN `.local` peers automatically.
 - **`zensh>` CLI**: `mdns [status | hostname <name> | resolve <name.local> | announce]`.
 
-### Phase 8: TCP Passive `LISTEN` & Embedded HTTP/1.1 + WebSocket Server (`net/zen_httpd.zc`)
+### Phase 8: TCP Passive `LISTEN` & Embedded HTTP/1.1 + WebSocket Server (`net/zen_httpd.zc`) — Completed (Zen-C)
 - **ZenTCP Server Mode**: Expand [zen_tcp.zc](file:///home/mark/projects/zen-rtos/net/zen_tcp.zc) to 4 sockets with `LISTEN`/`SYN_RCVD` states, `zen_tcp_listen()`, and `zen_tcp_accept()`.
 - **HTTP/1.1 + WebSocket Dashboard**: Serve a zero-RAM-cost (`.rodata` Flash) live dashboard at `http://zenrtos.local/`, JSON telemetry at `GET /api/status`, LED control at `POST /api/led`, and server-side RFC 6455 WebSocket live telemetry at `GET /ws`.
 - **`zensh>` CLI**: `httpd [start [port] | stop | status]`.
