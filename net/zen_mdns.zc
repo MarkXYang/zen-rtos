@@ -1,0 +1,696 @@
+// ZenMDNS: Freestanding RFC 6762 mDNS Responder & .local Resolver in Zen-C
+// Runs directly atop net/zen_net.zc UDP multicast (224.0.0.251:5353) with zero
+// heap allocation (~1.1 KB static RAM).
+// Supports:
+//   - Answering inbound mDNS queries for <hostname>.local (A, AAAA, ANY)
+//   - DNS-SD service discovery for _http._tcp.local & _services._dns-sd._udp.local
+//   - Gratuitous mDNS announcement on DHCP bind
+//   - Outbound .local A & AAAA resolution integrated into zen_dns_resolve/resolve6
+
+import "rtos.h" as rtos;
+
+// ZenNet & ZenNet6 hooks
+extern fn zen_net_is_up() -> bool;
+extern fn zen_net_get_ip() -> u32;
+extern fn zen_net_ip4_send(dst_ip: u32, proto: u8, payload: u8*, payload_len: u16) -> i32;
+extern fn zen_inet_checksum(data: u8*, len: usize) -> u16;
+extern fn zen_udp_sendto(src_port: u16, dst_ip: u32, dst_port: u16, data: u8*, len: u16) -> i32;
+extern fn zen_net6_has_global() -> bool;
+extern fn zen_net6_has_link_local() -> bool;
+extern fn zen_net6_get_global(out: u8*);
+extern fn zen_net6_get_link_local(out: u8*);
+
+// Constants (unique MDNS_ prefix across Zen-C translation units)
+def MDNS_PORT: u16          = 5353;
+def MDNS_MCAST_IP: u32      = 0xE00000FB; // 224.0.0.251
+def MDNS_TTL_SEC: u32       = 120;
+def MDNS_TYPE_A: u16        = 1;
+def MDNS_TYPE_PTR: u16      = 12;
+def MDNS_TYPE_TXT: u16      = 16;
+def MDNS_TYPE_AAAA: u16     = 28;
+def MDNS_TYPE_SRV: u16      = 33;
+def MDNS_TYPE_ANY: u16      = 255;
+def MDNS_CLASS_IN: u16      = 1;
+def MDNS_CLASS_FLUSH: u16   = 0x8001;
+def MDNS_TX_CAP: usize      = 384;
+
+// Static state
+let g_mdns_inited: bool     = false;
+let g_mdns_host: char[32];
+let g_mdns_fqdn: char[40];
+let g_mdns_rx_queries: u32  = 0;
+let g_mdns_tx_resps: u32    = 0;
+
+// Outbound .local query waiter state
+let g_mdns_q_active: bool   = false;
+let g_mdns_q_type: u16      = 0;
+let g_mdns_q_found: bool    = false;
+let g_mdns_q_ip4: u32       = 0;
+let g_mdns_q_ip6: u8[16];
+let g_mdns_q_target: char[64];
+let g_mdns_sem: rtos::rtos_sem_t;
+
+// Static scratch buffers (keep task/ISR stack small)
+let g_mdns_tx_buf: u8[384];
+let g_mdns_name_buf: char[96];
+
+fn mdns_wr_be16(p: u8*, v: u16) {
+    p[0] = (u8)(v >> 8);
+    p[1] = (u8)(v & 0xFF);
+}
+
+fn mdns_wr_be32(p: u8*, v: u32) {
+    p[0] = (u8)(v >> 24);
+    p[1] = (u8)((v >> 16) & 0xFF);
+    p[2] = (u8)((v >> 8) & 0xFF);
+    p[3] = (u8)(v & 0xFF);
+}
+
+fn mdns_rd_be16(p: u8*) -> u16 {
+    return ((u16)p[0] << 8) | (u16)p[1];
+}
+
+fn mdns_rd_be32(p: u8*) -> u32 {
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+fn mdns_tolower(c: char) -> char {
+    if c >= 'A' && c <= 'Z' {
+        return (char)((u32)c + 32);
+    }
+    return c;
+}
+
+fn mdns_streq_ci(a: char*, b: char*) -> bool {
+    if a == (char*)0 || b == (char*)0 {
+        return false;
+    }
+    let i: usize = 0;
+    while a[i] != '\0' && b[i] != '\0' {
+        if mdns_tolower(a[i]) != mdns_tolower(b[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    // Ignore optional trailing dot on either name
+    if a[i] == '.' && a[i + 1] == '\0' && b[i] == '\0' {
+        return true;
+    }
+    if b[i] == '.' && b[i + 1] == '\0' && a[i] == '\0' {
+        return true;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+fn mdns_rebuild_fqdn() {
+    let i: usize = 0;
+    while g_mdns_host[i] != '\0' && i < 31 {
+        g_mdns_fqdn[i] = g_mdns_host[i];
+        i = i + 1;
+    }
+    let sfx: char* = ".local";
+    let k: usize = 0;
+    while sfx[k] != '\0' && i + 1 < 40 {
+        g_mdns_fqdn[i] = sfx[k];
+        i = i + 1;
+        k = k + 1;
+    }
+    g_mdns_fqdn[i] = '\0';
+}
+
+// Encode dotted domain name (e.g. "zenrtos.local") into DNS wire labels
+fn mdns_encode_name(name: char*, dst: u8*, pos: usize, cap: usize) -> usize {
+    let p: usize = pos;
+    let i: usize = 0;
+    while name[i] != '\0' {
+        if name[i] == '.' {
+            i = i + 1;
+            continue;
+        }
+        let lbl_start: usize = i;
+        while name[i] != '\0' && name[i] != '.' {
+            i = i + 1;
+        }
+        let lbl_len: usize = i - lbl_start;
+        if lbl_len == 0 || lbl_len > 63 || p + 1 + lbl_len >= cap {
+            return 0;
+        }
+        dst[p] = (u8)lbl_len;
+        p = p + 1;
+        let k: usize = 0;
+        while k < lbl_len {
+            dst[p] = (u8)name[lbl_start + k];
+            p = p + 1;
+            k = k + 1;
+        }
+    }
+    if p >= cap {
+        return 0;
+    }
+    dst[p] = (u8)0;
+    return p + 1;
+}
+
+// Decode DNS wire name (with RFC 1035 compression pointers) into dotted string.
+// Returns new packet offset past the name field, or 0 on malformed input.
+fn mdns_decode_name(pkt: u8*, len: usize, offset: usize, out: char*, out_cap: usize) -> usize {
+    let pos: usize = offset;
+    let end_pos: usize = 0;
+    let jumped: bool = false;
+    let out_i: usize = 0;
+    let hops: u32 = 0;
+
+    while pos < len && hops < 16 {
+        let b: u8 = pkt[pos];
+        if b == 0 {
+            if !jumped {
+                end_pos = pos + 1;
+            }
+            break;
+        }
+        if (b & 0xC0) == 0xC0 {
+            if pos + 1 >= len {
+                return 0;
+            }
+            if !jumped {
+                end_pos = pos + 2;
+                jumped = true;
+            }
+            let ptr: usize = (((usize)b & 0x3F) << 8) | (usize)pkt[pos + 1];
+            if ptr >= len {
+                return 0;
+            }
+            pos = ptr;
+            hops = hops + 1;
+            continue;
+        }
+        if (b & 0xC0) != 0 {
+            return 0;
+        }
+        let llen: usize = (usize)b;
+        pos = pos + 1;
+        if pos + llen > len {
+            return 0;
+        }
+        if out_i > 0 && out_i + 1 < out_cap {
+            out[out_i] = '.';
+            out_i = out_i + 1;
+        }
+        let k: usize = 0;
+        while k < llen {
+            if out_i + 1 < out_cap {
+                out[out_i] = (char)pkt[pos + k];
+                out_i = out_i + 1;
+            }
+            k = k + 1;
+        }
+        pos = pos + llen;
+        hops = hops + 1;
+    }
+    if out_cap > 0 {
+        out[out_i] = '\0';
+    }
+    return end_pos;
+}
+
+fn mdns_append_rr_a(buf: u8*, pos: usize, cap: usize, name: char*, ip: u32) -> usize {
+    let p: usize = mdns_encode_name(name, buf, pos, cap);
+    if p == 0 || p + 14 > cap {
+        return 0;
+    }
+    mdns_wr_be16(&buf[p + 0], MDNS_TYPE_A);
+    mdns_wr_be16(&buf[p + 2], MDNS_CLASS_FLUSH);
+    mdns_wr_be32(&buf[p + 4], MDNS_TTL_SEC);
+    mdns_wr_be16(&buf[p + 8], (u16)4);
+    mdns_wr_be32(&buf[p + 10], ip);
+    return p + 14;
+}
+
+fn mdns_append_rr_aaaa(buf: u8*, pos: usize, cap: usize, name: char*, ip6: u8*) -> usize {
+    let p: usize = mdns_encode_name(name, buf, pos, cap);
+    if p == 0 || p + 26 > cap {
+        return 0;
+    }
+    mdns_wr_be16(&buf[p + 0], MDNS_TYPE_AAAA);
+    mdns_wr_be16(&buf[p + 2], MDNS_CLASS_FLUSH);
+    mdns_wr_be32(&buf[p + 4], MDNS_TTL_SEC);
+    mdns_wr_be16(&buf[p + 8], (u16)16);
+    let i: usize = 0;
+    while i < 16 {
+        buf[p + 10 + i] = ip6[i];
+        i = i + 1;
+    }
+    return p + 26;
+}
+
+fn mdns_append_rr_ptr(buf: u8*, pos: usize, cap: usize, owner: char*, target: char*) -> usize {
+    let p: usize = mdns_encode_name(owner, buf, pos, cap);
+    if p == 0 || p + 12 > cap {
+        return 0;
+    }
+    mdns_wr_be16(&buf[p + 0], MDNS_TYPE_PTR);
+    mdns_wr_be16(&buf[p + 2], MDNS_CLASS_IN);
+    mdns_wr_be32(&buf[p + 4], MDNS_TTL_SEC);
+    let rdata_start: usize = p + 10;
+    let end_p: usize = mdns_encode_name(target, buf, rdata_start, cap);
+    if end_p == 0 {
+        return 0;
+    }
+    mdns_wr_be16(&buf[p + 8], (u16)(end_p - rdata_start));
+    return end_p;
+}
+
+fn mdns_send_host_response(dst_ip: u32, dst_port: u16, want_a: bool, want_aaaa: bool) -> i32 {
+    let our_ip: u32 = zen_net_get_ip();
+    let has_ip6: bool = zen_net6_has_global() || zen_net6_has_link_local();
+    let ip6: u8[16];
+    if zen_net6_has_global() {
+        zen_net6_get_global(&ip6[0]);
+    } else if zen_net6_has_link_local() {
+        zen_net6_get_link_local(&ip6[0]);
+    }
+
+    let do_a: bool = want_a && (our_ip != 0);
+    let do_aaaa: bool = want_aaaa && has_ip6;
+    if !do_a && !do_aaaa {
+        return -1;
+    }
+
+    let i: usize = 0;
+    while i < 12 {
+        g_mdns_tx_buf[i] = (u8)0;
+        i = i + 1;
+    }
+    mdns_wr_be16(&g_mdns_tx_buf[2], (u16)0x8400); // QR=1, AA=1
+    let ancount: u16 = 0;
+    let pos: usize = 12;
+
+    if do_a {
+        let next_p: usize = mdns_append_rr_a(&g_mdns_tx_buf[0], pos, MDNS_TX_CAP, &g_mdns_fqdn[0], our_ip);
+        if next_p > 0 {
+            pos = next_p;
+            ancount = ancount + (u16)1;
+        }
+    }
+    if do_aaaa {
+        let next_p: usize = mdns_append_rr_aaaa(&g_mdns_tx_buf[0], pos, MDNS_TX_CAP, &g_mdns_fqdn[0], &ip6[0]);
+        if next_p > 0 {
+            pos = next_p;
+            ancount = ancount + (u16)1;
+        }
+    }
+    if ancount == 0 {
+        return -1;
+    }
+    mdns_wr_be16(&g_mdns_tx_buf[6], ancount);
+    g_mdns_tx_resps = g_mdns_tx_resps + 1;
+    return zen_udp_sendto(MDNS_PORT, dst_ip, dst_port, &g_mdns_tx_buf[0], (u16)pos);
+}
+
+fn mdns_send_dnssd_response(dst_ip: u32, dst_port: u16, enum_services: bool) -> i32 {
+    let i: usize = 0;
+    while i < 12 {
+        g_mdns_tx_buf[i] = (u8)0;
+        i = i + 1;
+    }
+    mdns_wr_be16(&g_mdns_tx_buf[2], (u16)0x8400); // QR=1, AA=1
+
+    let pos: usize = 12;
+    let ancount: u16 = 0;
+    if enum_services {
+        let p1: usize = mdns_append_rr_ptr(&g_mdns_tx_buf[0], pos, MDNS_TX_CAP,
+                                           "_services._dns-sd._udp.local", "_http._tcp.local");
+        if p1 > 0 {
+            pos = p1;
+            ancount = ancount + (u16)1;
+        }
+    } else {
+        // Build instance name "<hostname>._http._tcp.local"
+        let inst: char[64];
+        let k: usize = 0;
+        while g_mdns_host[k] != '\0' && k < 31 {
+            inst[k] = g_mdns_host[k];
+            k = k + 1;
+        }
+        let sfx: char* = "._http._tcp.local";
+        let j: usize = 0;
+        while sfx[j] != '\0' && k + 1 < 64 {
+            inst[k] = sfx[j];
+            k = k + 1;
+            j = j + 1;
+        }
+        inst[k] = '\0';
+
+        let p1: usize = mdns_append_rr_ptr(&g_mdns_tx_buf[0], pos, MDNS_TX_CAP,
+                                           "_http._tcp.local", &inst[0]);
+        if p1 > 0 {
+            pos = p1;
+            ancount = ancount + (u16)1;
+        }
+        let our_ip: u32 = zen_net_get_ip();
+        if our_ip != 0 {
+            let p2: usize = mdns_append_rr_a(&g_mdns_tx_buf[0], pos, MDNS_TX_CAP, &g_mdns_fqdn[0], our_ip);
+            if p2 > 0 {
+                pos = p2;
+                ancount = ancount + (u16)1;
+            }
+        }
+    }
+    if ancount == 0 {
+        return -1;
+    }
+    mdns_wr_be16(&g_mdns_tx_buf[6], ancount);
+    g_mdns_tx_resps = g_mdns_tx_resps + 1;
+    return zen_udp_sendto(MDNS_PORT, dst_ip, dst_port, &g_mdns_tx_buf[0], (u16)pos);
+}
+
+// ===========================================================================
+// Public mDNS API
+// ===========================================================================
+
+@used
+fn zen_mdns_init() {
+    g_mdns_rx_queries = 0;
+    g_mdns_tx_resps   = 0;
+    g_mdns_q_active   = false;
+    g_mdns_q_found    = false;
+    rtos::rtos_sem_init(&g_mdns_sem, 0, 1);
+    if !g_mdns_inited {
+        zen_mdns_set_hostname("zenrtos");
+        g_mdns_inited = true;
+    }
+}
+
+@used
+fn zen_mdns_set_hostname(name: char*) {
+    if name == (char*)0 || name[0] == '\0' {
+        return;
+    }
+    let i: usize = 0;
+    while name[i] != '\0' && name[i] != '.' && i < 31 {
+        g_mdns_host[i] = mdns_tolower(name[i]);
+        i = i + 1;
+    }
+    g_mdns_host[i] = '\0';
+    mdns_rebuild_fqdn();
+}
+
+@used
+fn zen_mdns_get_hostname() -> char* {
+    return &g_mdns_fqdn[0];
+}
+
+@used
+fn zen_mdns_is_local_name(host: char*) -> bool {
+    if host == (char*)0 {
+        return false;
+    }
+    let n: usize = 0;
+    while host[n] != '\0' {
+        n = n + 1;
+    }
+    if n > 0 && host[n - 1] == '.' {
+        n = n - 1;
+    }
+    if n < 7 {
+        return false;
+    }
+    let sfx: char* = ".local";
+    let i: usize = 0;
+    while i < 6 {
+        if mdns_tolower(host[n - 6 + i]) != sfx[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn mdns_send_igmp_join() {
+    // RFC 2236 IGMPv2 Membership Report for 224.0.0.251 (satisfies AP IGMP snooping)
+    let igmp: u8[8];
+    igmp[0] = (u8)0x16; // V2 Membership Report
+    igmp[1] = (u8)0x00;
+    igmp[2] = (u8)0x00;
+    igmp[3] = (u8)0x00;
+    mdns_wr_be32(&igmp[4], MDNS_MCAST_IP);
+    let cs: u16 = zen_inet_checksum(&igmp[0], 8);
+    mdns_wr_be16(&igmp[2], cs);
+    let _rc: i32 = zen_net_ip4_send(MDNS_MCAST_IP, (u8)2, &igmp[0], (u16)8);
+}
+
+@used
+fn zen_mdns_announce() -> i32 {
+    if !g_mdns_inited || !zen_net_is_up() {
+        return -1;
+    }
+    mdns_send_igmp_join();
+    return mdns_send_host_response(MDNS_MCAST_IP, MDNS_PORT, true, true);
+}
+
+@used
+fn zen_mdns_rx(src_ip: u32, src_port: u16, pkt: u8*, len: usize) {
+    if !g_mdns_inited || pkt == (u8*)0 || len < 12 {
+        return;
+    }
+    let flags: u16   = mdns_rd_be16(&pkt[2]);
+    let qdcount: u16 = mdns_rd_be16(&pkt[4]);
+    let ancount: u16 = mdns_rd_be16(&pkt[6]);
+    let nscount: u16 = mdns_rd_be16(&pkt[8]);
+    let arcount: u16 = mdns_rd_be16(&pkt[10]);
+
+    // 1. Handle inbound mDNS Query (QR == 0)
+    if (flags & 0x8000) == 0 {
+        let pos: usize = 12;
+        let q: u16 = 0;
+        let want_a: bool = false;
+        let want_aaaa: bool = false;
+        let want_http_ptr: bool = false;
+        let want_enum_ptr: bool = false;
+        let unicast_reply: bool = (src_port != MDNS_PORT);
+
+        while q < qdcount && pos < len {
+            let next_p: usize = mdns_decode_name(pkt, len, pos, &g_mdns_name_buf[0], 96);
+            if next_p == 0 || next_p + 4 > len {
+                break;
+            }
+            let qtype: u16  = mdns_rd_be16(&pkt[next_p]);
+            let qclass: u16 = mdns_rd_be16(&pkt[next_p + 2]);
+            pos = next_p + 4;
+            if (qclass & 0x8000) != 0 {
+                unicast_reply = true;
+            }
+
+            if mdns_streq_ci(&g_mdns_name_buf[0], &g_mdns_fqdn[0]) {
+                if qtype == MDNS_TYPE_A || qtype == MDNS_TYPE_ANY {
+                    want_a = true;
+                }
+                if qtype == MDNS_TYPE_AAAA || qtype == MDNS_TYPE_ANY {
+                    want_aaaa = true;
+                }
+            } else if mdns_streq_ci(&g_mdns_name_buf[0], "_http._tcp.local") &&
+                      (qtype == MDNS_TYPE_PTR || qtype == MDNS_TYPE_ANY) {
+                want_http_ptr = true;
+            } else if mdns_streq_ci(&g_mdns_name_buf[0], "_services._dns-sd._udp.local") &&
+                      (qtype == MDNS_TYPE_PTR || qtype == MDNS_TYPE_ANY) {
+                want_enum_ptr = true;
+            }
+            q = q + (u16)1;
+        }
+
+        if want_a || want_aaaa || want_http_ptr || want_enum_ptr {
+            g_mdns_rx_queries = g_mdns_rx_queries + 1;
+            let dst_ip: u32 = MDNS_MCAST_IP;
+            let dst_port: u16 = MDNS_PORT;
+            if unicast_reply && src_ip != 0 {
+                dst_ip = src_ip;
+                dst_port = src_port;
+            }
+            if want_a || want_aaaa {
+                let _rc: i32 = mdns_send_host_response(dst_ip, dst_port, want_a, want_aaaa);
+            }
+            if want_http_ptr {
+                let _rc: i32 = mdns_send_dnssd_response(dst_ip, dst_port, false);
+            }
+            if want_enum_ptr {
+                let _rc: i32 = mdns_send_dnssd_response(dst_ip, dst_port, true);
+            }
+        }
+        return;
+    }
+
+    // 2. Handle inbound mDNS Response (QR == 1) for active .local lookup
+    if !g_mdns_q_active {
+        return;
+    }
+    let pos: usize = 12;
+    let q: u16 = 0;
+    while q < qdcount && pos < len {
+        let next_p: usize = mdns_decode_name(pkt, len, pos, &g_mdns_name_buf[0], 96);
+        if next_p == 0 || next_p + 4 > len {
+            return;
+        }
+        pos = next_p + 4;
+        q = q + (u16)1;
+    }
+
+    let total_rr: u32 = (u32)ancount + (u32)nscount + (u32)arcount;
+    let r: u32 = 0;
+    while r < total_rr && pos < len {
+        let next_p: usize = mdns_decode_name(pkt, len, pos, &g_mdns_name_buf[0], 96);
+        if next_p == 0 || next_p + 10 > len {
+            return;
+        }
+        let rtype: u16  = mdns_rd_be16(&pkt[next_p]);
+        let rclass: u16 = mdns_rd_be16(&pkt[next_p + 2]) & (u16)0x7FFF;
+        let rdlen: u16  = mdns_rd_be16(&pkt[next_p + 8]);
+        pos = next_p + 10;
+        if pos + (usize)rdlen > len {
+            return;
+        }
+
+        if rclass == MDNS_CLASS_IN && mdns_streq_ci(&g_mdns_name_buf[0], &g_mdns_q_target[0]) {
+            if g_mdns_q_type == MDNS_TYPE_A && rtype == MDNS_TYPE_A && rdlen == 4 {
+                g_mdns_q_ip4    = mdns_rd_be32(&pkt[pos]);
+                g_mdns_q_found  = true;
+                g_mdns_q_active = false;
+                rtos::rtos_sem_signal(&g_mdns_sem);
+                return;
+            }
+            if g_mdns_q_type == MDNS_TYPE_AAAA && rtype == MDNS_TYPE_AAAA && rdlen == 16 {
+                let k: usize = 0;
+                while k < 16 {
+                    g_mdns_q_ip6[k] = pkt[pos + k];
+                    k = k + 1;
+                }
+                g_mdns_q_found  = true;
+                g_mdns_q_active = false;
+                rtos::rtos_sem_signal(&g_mdns_sem);
+                return;
+            }
+        }
+        pos = pos + (usize)rdlen;
+        r = r + 1;
+    }
+}
+
+fn mdns_send_query(host: char*, qtype: u16, req_unicast: bool) -> i32 {
+    let i: usize = 0;
+    while i < 12 {
+        g_mdns_tx_buf[i] = (u8)0;
+        i = i + 1;
+    }
+    mdns_wr_be16(&g_mdns_tx_buf[4], (u16)1); // QDCOUNT = 1
+    let pos: usize = mdns_encode_name(host, &g_mdns_tx_buf[0], 12, MDNS_TX_CAP);
+    if pos == 0 || pos + 4 > MDNS_TX_CAP {
+        return -1;
+    }
+    let qclass: u16 = MDNS_CLASS_IN;
+    if req_unicast {
+        qclass = MDNS_CLASS_FLUSH; // RFC 6762 §5.4 QU bit: request unicast reply
+    }
+    mdns_wr_be16(&g_mdns_tx_buf[pos], qtype);
+    mdns_wr_be16(&g_mdns_tx_buf[pos + 2], qclass);
+    return zen_udp_sendto(MDNS_PORT, MDNS_MCAST_IP, MDNS_PORT, &g_mdns_tx_buf[0], (u16)(pos + 4));
+}
+
+@used
+fn zen_mdns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool {
+    if !g_mdns_inited || host == (char*)0 || out_ip == (u32*)0 || !zen_net_is_up() {
+        return false;
+    }
+    // Fast-path: self lookup
+    if mdns_streq_ci(host, &g_mdns_fqdn[0]) {
+        *out_ip = zen_net_get_ip();
+        return *out_ip != 0;
+    }
+
+    let i: usize = 0;
+    while host[i] != '\0' && i < 63 {
+        g_mdns_q_target[i] = host[i];
+        i = i + 1;
+    }
+    g_mdns_q_target[i] = '\0';
+    g_mdns_q_type   = MDNS_TYPE_A;
+    g_mdns_q_found  = false;
+    g_mdns_q_active = true;
+    rtos::rtos_sem_init(&g_mdns_sem, 0, 1);
+
+    let per_try: u32 = timeout_ms / 2;
+    if per_try < 300 {
+        per_try = 300;
+    }
+    let attempt: u32 = 0;
+    while attempt < 2 && !g_mdns_q_found {
+        let _rc: i32 = mdns_send_query(host, MDNS_TYPE_A, attempt == 0);
+        let _ok: bool = rtos::rtos_sem_wait(&g_mdns_sem, per_try);
+        attempt = attempt + 1;
+    }
+    g_mdns_q_active = false;
+    if g_mdns_q_found {
+        *out_ip = g_mdns_q_ip4;
+        return true;
+    }
+    return false;
+}
+
+@used
+fn zen_mdns_resolve6(host: char*, out_ip6: u8*, timeout_ms: u32) -> bool {
+    if !g_mdns_inited || host == (char*)0 || out_ip6 == (u8*)0 || !zen_net_is_up() {
+        return false;
+    }
+    // Fast-path: self lookup
+    if mdns_streq_ci(host, &g_mdns_fqdn[0]) {
+        if zen_net6_has_global() {
+            zen_net6_get_global(out_ip6);
+            return true;
+        }
+        if zen_net6_has_link_local() {
+            zen_net6_get_link_local(out_ip6);
+            return true;
+        }
+        return false;
+    }
+
+    let i: usize = 0;
+    while host[i] != '\0' && i < 63 {
+        g_mdns_q_target[i] = host[i];
+        i = i + 1;
+    }
+    g_mdns_q_target[i] = '\0';
+    g_mdns_q_type   = MDNS_TYPE_AAAA;
+    g_mdns_q_found  = false;
+    g_mdns_q_active = true;
+    rtos::rtos_sem_init(&g_mdns_sem, 0, 1);
+
+    let per_try: u32 = timeout_ms / 2;
+    if per_try < 300 {
+        per_try = 300;
+    }
+    let attempt: u32 = 0;
+    while attempt < 2 && !g_mdns_q_found {
+        let _rc: i32 = mdns_send_query(host, MDNS_TYPE_AAAA, attempt == 0);
+        let _ok: bool = rtos::rtos_sem_wait(&g_mdns_sem, per_try);
+        attempt = attempt + 1;
+    }
+    g_mdns_q_active = false;
+    if g_mdns_q_found {
+        let k: usize = 0;
+        while k < 16 {
+            out_ip6[k] = g_mdns_q_ip6[k];
+            k = k + 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+@used
+fn zen_mdns_get_rx_queries() -> u32 {
+    return g_mdns_rx_queries;
+}
+
+@used
+fn zen_mdns_get_tx_responses() -> u32 {
+    return g_mdns_tx_resps;
+}

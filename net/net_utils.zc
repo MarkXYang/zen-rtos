@@ -15,6 +15,9 @@ extern fn zen_udp_slot_port(slot: i32) -> u16;
 extern fn zen_udp_sendto(src_port: u16, dst_ip: u32, dst_port: u16, data: u8*, len: u16) -> i32;
 extern fn zen_udp_recvfrom(slot: i32, buf: u8*, cap: u16,
                            src_ip: u32*, src_port: u16*, timeout_ms: u32) -> i32;
+extern fn zen_mdns_is_local_name(host: char*) -> bool;
+extern fn zen_mdns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
+extern fn zen_mdns_resolve6(host: char*, out_ip6: u8*, timeout_ms: u32) -> bool;
 
 // Constants
 def DNS_PORT: u16            = 53;
@@ -192,6 +195,9 @@ fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool {
     if zen_ip4_parse(host, out_ip) {
         return true;
     }
+    if zen_mdns_is_local_name(host) {
+        return zen_mdns_resolve(host, out_ip, timeout_ms);
+    }
     if !zen_net_is_up() {
         return false;
     }
@@ -302,6 +308,9 @@ fn zen_dns_resolve6(host: char*, out_ip6: u8*, timeout_ms: u32) -> bool {
     }
     if zen_ip6_parse(host, out_ip6) {
         return true;
+    }
+    if zen_mdns_is_local_name(host) {
+        return zen_mdns_resolve6(host, out_ip6, timeout_ms);
     }
     if !zen_net_is_up() {
         return false;

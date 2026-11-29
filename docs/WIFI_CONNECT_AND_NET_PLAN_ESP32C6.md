@@ -221,6 +221,22 @@ net/
 
 ---
 
+### Phase 7: Native mDNS Responder & `.local` Resolver (`net/zen_mdns.zc`) — Completed (Zen-C)
+- **RFC 6762 / DNS-SD Responder**: Answers `A`/`AAAA` queries for `<hostname>.local` (default `zenrtos.local`) and DNS-SD `PTR` queries for `_http._tcp.local` / `_services._dns-sd._udp.local` over `224.0.0.251:5353` (`TTL=255`, RFC 1112 multicast MAC `01:00:5E:00:00:FB`), with gratuitous announcement + RFC 2236 IGMPv2 membership report on DHCP bind.
+- **Transparent `.local` Resolution**: Hooked into `zen_dns_resolve()` and `zen_dns_resolve6()` with RFC 6762 §5.4 `QU` unicast-response support so `ping`, `http`, `mqtt`, and `ws` resolve LAN `.local` peers automatically.
+- **`zensh>` CLI**: `mdns [status | hostname <name> | resolve <name.local> | announce]`.
+
+### Phase 8: TCP Passive `LISTEN` & Embedded HTTP/1.1 + WebSocket Server (`net/zen_httpd.zc`)
+- **ZenTCP Server Mode**: Expand [zen_tcp.zc](file:///home/mark/projects/zen-rtos/net/zen_tcp.zc) to 4 sockets with `LISTEN`/`SYN_RCVD` states, `zen_tcp_listen()`, and `zen_tcp_accept()`.
+- **HTTP/1.1 + WebSocket Dashboard**: Serve a zero-RAM-cost (`.rodata` Flash) live dashboard at `http://zenrtos.local/`, JSON telemetry at `GET /api/status`, LED control at `POST /api/led`, and server-side RFC 6455 WebSocket live telemetry at `GET /ws`.
+- **`zensh>` CLI**: `httpd [start [port] | stop | status]`.
+
+### Phase 9: Native TLS 1.3 Client (`net/zen_tls.zc` -> `https://`, `wss://`, `mqtts://`)
+- **Freestanding Crypto (`net/zen_tls_crypto.zc`)**: `SHA-256`, `HMAC-SHA256`, `HKDF-SHA256`, `X25519`, `ChaCha20-Poly1305` (`0x1303`), and `AES-128-GCM` (`0x1301`).
+- **RFC 8446 Client Handshake & Record Layer**: 1-RTT TLS 1.3 with SNI, SPKI pinning / optional X.509 verification, layered seamlessly beneath HTTP, MQTT, and WebSocket clients.
+
+---
+
 ## 4. Target `zensh>` & Zen-C Application Experience
 
 ### 4.1 Interactive `zensh>` Commands

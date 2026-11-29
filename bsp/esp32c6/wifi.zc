@@ -125,6 +125,14 @@ extern fn zen_ws_get_path() -> char*;
 extern fn zen_ws_get_tx_count() -> u32;
 extern fn zen_ws_get_rx_count() -> u32;
 
+// ZenMDNS Phase 7 mDNS Responder & .local Resolver API (net/zen_mdns.zc)
+extern fn zen_mdns_set_hostname(name: char*);
+extern fn zen_mdns_get_hostname() -> char*;
+extern fn zen_mdns_announce() -> i32;
+extern fn zen_mdns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
+extern fn zen_mdns_get_rx_queries() -> u32;
+extern fn zen_mdns_get_tx_responses() -> u32;
+
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
 
@@ -1395,9 +1403,80 @@ fn cmd_ws(cmd: char*) {
     bsp_uart_puts("Usage: ws [connect <host> [port] [path] | send <msg> | recv [sec] | ping [msg] | status | close]\n");
 }
 
+fn cmd_mdns(cmd: char*) {
+    if wifi_starts_with(cmd, "mdns status") || cmd[4] == '\0' {
+        bsp_uart_puts("[mdns] Hostname : ");
+        bsp_uart_puts(zen_mdns_get_hostname());
+        bsp_uart_puts("\n[mdns] Queries  : ");
+        bsp_uart_putdec(zen_mdns_get_rx_queries());
+        bsp_uart_puts(" rx | ");
+        bsp_uart_putdec(zen_mdns_get_tx_responses());
+        bsp_uart_puts(" tx responses\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "mdns announce") {
+        if !zen_net_is_up() {
+            bsp_uart_puts("Network interface is DOWN.\n");
+            return;
+        }
+        if zen_mdns_announce() == 0 {
+            bsp_uart_puts("[mdns] Announced ");
+            bsp_uart_puts(zen_mdns_get_hostname());
+            bsp_uart_puts(" on 224.0.0.251:5353\n");
+        } else {
+            bsp_uart_puts("[mdns] Announce failed.\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "mdns hostname ") {
+        let name: char[32];
+        if wifi_copy_token(&cmd[14], &name[0], 32) == 0 {
+            bsp_uart_puts("Usage: mdns hostname <name>\n");
+            return;
+        }
+        zen_mdns_set_hostname(&name[0]);
+        bsp_uart_puts("[mdns] Hostname set to ");
+        bsp_uart_puts(zen_mdns_get_hostname());
+        bsp_uart_puts("\n");
+        if zen_net_is_up() {
+            let _rc: i32 = zen_mdns_announce();
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "mdns resolve ") {
+        if !zen_net_is_up() {
+            bsp_uart_puts("Network interface is DOWN.\n");
+            return;
+        }
+        let target: char[64];
+        if wifi_copy_token(&cmd[13], &target[0], 64) == 0 {
+            bsp_uart_puts("Usage: mdns resolve <name.local>\n");
+            return;
+        }
+        let ip: u32 = 0;
+        if zen_mdns_resolve(&target[0], &ip, 2000) {
+            bsp_uart_puts("[mdns] ");
+            bsp_uart_puts(&target[0]);
+            bsp_uart_puts(" -> ");
+            wifi_put_ip(ip);
+            bsp_uart_puts("\n");
+        } else {
+            bsp_uart_puts("[mdns] No reply for '");
+            bsp_uart_puts(&target[0]);
+            bsp_uart_puts("'\n");
+        }
+        return;
+    }
+    bsp_uart_puts("Usage: mdns [status | hostname <name> | resolve <name.local> | announce]\n");
+}
+
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell
 @used
 fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if wifi_starts_with(cmd, "mdns") && (cmd[4] == '\0' || cmd[4] == ' ') {
+        cmd_mdns(cmd);
+        return true;
+    }
     if wifi_starts_with(cmd, "ws") && (cmd[2] == '\0' || cmd[2] == ' ') {
         cmd_ws(cmd);
         return true;

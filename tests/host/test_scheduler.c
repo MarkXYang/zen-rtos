@@ -10,6 +10,7 @@
 #include "zen_net6.h"
 #include "zen_mqtt.h"
 #include "zen_ws.h"
+#include "zen_mdns.h"
 
 void bsp_uart_puts(const char *s) { (void)s; }
 
@@ -1278,6 +1279,101 @@ static void test_zen_ws_rfc6455(void) {
     printf("          RFC 6455 Accept vector, masked framing, auto-Pong & echo verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 21: ZenMDNS Phase 7 (RFC 6762 Responder, DNS-SD & .local Resolution)
+// -------------------------------------------------------------------------
+static int32_t mock_mdns_peer_tx(const uint8_t *frame, uint16_t len) {
+    mock_eth_tx(frame, len);
+    // Intercept outbound mDNS query on 224.0.0.251:5353 for "mypc.local" -> reply 192.168.1.50
+    if (len < 14 + 20 + 8 + 12 || frame[12] != 0x08 || frame[13] != 0x00 || frame[23] != 17) {
+        return 0;
+    }
+    uint16_t dst_port = (uint16_t)((frame[36] << 8) | frame[37]);
+    if (dst_port != 5353) {
+        return 0;
+    }
+    const uint8_t *dns = frame + 42;
+    if ((dns[2] & 0x80U) != 0) {
+        return 0; // Ignore responses
+    }
+    // Check if query contains "mypc" label
+    if (len > 42 + 17 && dns[12] == 4 && memcmp(dns + 13, "mypc", 4) == 0) {
+        static const uint8_t peer_mac[6] = { 0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33 };
+        static const uint8_t mcast_mac[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB };
+        uint8_t resp[64];
+        memset(resp, 0, sizeof(resp));
+        resp[2] = 0x84; resp[3] = 0x00; // QR=1, AA=1
+        resp[7] = 1;                    // ANCOUNT=1
+        uint8_t rr[] = {
+            4, 'm', 'y', 'p', 'c', 5, 'l', 'o', 'c', 'a', 'l', 0,
+            0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4, 192, 168, 1, 50
+        };
+        memcpy(resp + 12, rr, sizeof(rr));
+        uint8_t f[160];
+        uint16_t flen = 0;
+        build_mock_ipv4_udp(f, &flen, peer_mac, mcast_mac, 0xC0A80132U, ZEN_MDNS_MCAST_IP,
+                            5353, 5353, resp, (uint16_t)(12 + sizeof(rr)));
+        zen_net_rx_frame(f, flen);
+    }
+    return 0;
+}
+
+static void test_zen_mdns_rfc6762(void) {
+    printf("[TEST 21] Verifying ZenMDNS RFC 6762 responder, DNS-SD & .local resolver...\n");
+
+    assert(zen_mdns_is_local_name("zenrtos.local"));
+    assert(zen_mdns_is_local_name("MYPC.LOCAL."));
+    assert(!zen_mdns_is_local_name("google.com"));
+    assert(!zen_mdns_is_local_name(".local"));
+
+    static const uint8_t sta_mac[6]   = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t peer_mac[6]  = { 0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33 };
+    static const uint8_t mcast_mac[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB };
+
+    zen_net_init(sta_mac, (void *)mock_mdns_peer_tx);
+    zen_net_set_static(0xC0A8018EU, 0xFFFFFF00U, 0xC0A80101U, 0xC0A80101U);
+    zen_net_set_link(true);
+    zen_mdns_set_hostname("zenrtos");
+    assert(strcmp(zen_mdns_get_hostname(), "zenrtos.local") == 0);
+
+    // 1. Inject inbound mDNS A query for "zenrtos.local" on 224.0.0.251:5353
+    uint8_t qpkt[64];
+    size_t qlen = zen_dns_build_query("zenrtos.local", 0, qpkt, sizeof(qpkt));
+    uint8_t frame[160];
+    uint16_t flen = 0;
+    build_mock_ipv4_udp(frame, &flen, peer_mac, mcast_mac, 0xC0A80132U, ZEN_MDNS_MCAST_IP,
+                        5353, 5353, qpkt, (uint16_t)qlen);
+    uint32_t prev_tx = g_mock_tx_cnt;
+    zen_net_rx_frame(frame, flen);
+    assert(g_mock_tx_cnt == prev_tx + 1);
+    assert(memcmp(g_mock_tx_buf + 0, mcast_mac, 6) == 0);  // RFC 1112 multicast MAC
+    assert(g_mock_tx_buf[22] == 255);                      // RFC 6762 TTL=255
+    assert(g_mock_tx_buf[44] == 0x84);                     // QR=1, AA=1
+    assert(g_mock_tx_buf[g_mock_tx_len - 4] == 192 && g_mock_tx_buf[g_mock_tx_len - 1] == 142);
+    assert(zen_mdns_get_rx_queries() == 1 && zen_mdns_get_tx_responses() == 1);
+
+    // 2. Inject DNS-SD PTR query for "_http._tcp.local"
+    qlen = zen_dns_build_query_type("_http._tcp.local", 12, 0, qpkt, sizeof(qpkt));
+    build_mock_ipv4_udp(frame, &flen, peer_mac, mcast_mac, 0xC0A80132U, ZEN_MDNS_MCAST_IP,
+                        5353, 5353, qpkt, (uint16_t)qlen);
+    prev_tx = g_mock_tx_cnt;
+    zen_net_rx_frame(frame, flen);
+    assert(g_mock_tx_cnt == prev_tx + 1);
+    assert(g_mock_tx_buf[44] == 0x84);
+
+    // 3. Outbound .local resolution transparently routed via zen_dns_resolve()
+    uint32_t resolved = 0;
+    assert(zen_dns_resolve("mypc.local", &resolved, 200));
+    assert(resolved == 0xC0A80132U); // 192.168.1.50
+
+    // 4. Self lookup fast-path
+    resolved = 0;
+    assert(zen_dns_resolve("zenrtos.local", &resolved, 200));
+    assert(resolved == 0xC0A8018EU);
+
+    printf("          mDNS multicast MAC, TTL=255, A/DNS-SD replies & .local resolve verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -1303,9 +1399,10 @@ int main(void) {
     test_zen_net6_ipv6_slaac_ndp_and_ping6();
     test_zen_mqtt_v311();
     test_zen_ws_rfc6455();
+    test_zen_mdns_rfc6762();
 
     printf("====================================================\n");
-    printf("  ALL 20 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 21 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }
