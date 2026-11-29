@@ -722,7 +722,19 @@ int32_t ble_drv_acl_tx(const uint8_t *acl, uint16_t len) {
     return 0;
 }
 
-// Send an HCI Command and wait for Command Complete (0x0E)
+// Non-blocking HCI Command TX (safe to call from ble_ll event callbacks, e.g. LTK Request Reply)
+int32_t ble_drv_hci_cmd_async(uint16_t opcode, const uint8_t *params, uint8_t plen) {
+    if (!g_ble_inited) return -1;
+    uint8_t *cmd = r_ble_hci_trans_buf_alloc(3); // BLE_HCI_TRANS_BUF_CMD = 3
+    if (!cmd) return -2;
+    cmd[0] = (uint8_t)(opcode & 0xFFU);
+    cmd[1] = (uint8_t)(opcode >> 8);
+    cmd[2] = plen;
+    if (plen > 0 && params) memcpy(cmd + 3, params, plen);
+    return (r_ble_hci_trans_hs_cmd_tx(cmd) == 0) ? 0 : -3;
+}
+
+// Send an HCI Command and wait for Command Complete (0x0E) or Command Status (0x0F)
 int32_t ble_drv_hci_cmd_sync(uint16_t opcode, const uint8_t *params, uint8_t plen,
                              uint8_t *rsp_out, uint8_t rsp_cap, uint32_t timeout_ms) {
     if (!g_ble_inited) return -1;

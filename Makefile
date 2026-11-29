@@ -106,7 +106,7 @@ test: $(BUILD_DIR)/test_scheduler
 	@echo "--- Executing ZenRTOS Host Test Suite ---"
 	@./$(BUILD_DIR)/test_scheduler
 
-$(BUILD_DIR)/test_scheduler: tests/host/test_scheduler.c kernel/rtos.c $(BUILD_DIR)/esp32c6_wpa2_crypto_zc.c $(BUILD_DIR)/zen_net_zc.c $(BUILD_DIR)/net_utils_zc.c $(BUILD_DIR)/zen_tcp_zc.c $(BUILD_DIR)/zen_net6_zc.c $(BUILD_DIR)/zen_mqtt_zc.c $(BUILD_DIR)/zen_ws_zc.c $(BUILD_DIR)/zen_mdns_zc.c $(BUILD_DIR)/zen_httpd_zc.c $(BUILD_DIR)/zen_tls_crypto_zc.c $(BUILD_DIR)/zen_tls_zc.c $(BUILD_DIR)/zen_ble_zc.c $(BUILD_DIR)/zen_ble_gatt_zc.c $(BUILD_DIR)/zen_kv_zc.c $(BUILD_DIR)/zen_fs_zc.c
+$(BUILD_DIR)/test_scheduler: tests/host/test_scheduler.c kernel/rtos.c $(BUILD_DIR)/esp32c6_wpa2_crypto_zc.c $(BUILD_DIR)/zen_net_zc.c $(BUILD_DIR)/net_utils_zc.c $(BUILD_DIR)/zen_tcp_zc.c $(BUILD_DIR)/zen_net6_zc.c $(BUILD_DIR)/zen_mqtt_zc.c $(BUILD_DIR)/zen_ws_zc.c $(BUILD_DIR)/zen_mdns_zc.c $(BUILD_DIR)/zen_httpd_zc.c $(BUILD_DIR)/zen_tls_crypto_zc.c $(BUILD_DIR)/zen_tls_zc.c $(BUILD_DIR)/zen_ble_zc.c $(BUILD_DIR)/zen_ble_gatt_zc.c $(BUILD_DIR)/zen_ble_smp_zc.c $(BUILD_DIR)/zen_kv_zc.c $(BUILD_DIR)/zen_fs_zc.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC_HOST) $(CFLAGS_HOST) $^ -o $@
 
@@ -209,6 +209,11 @@ $(BUILD_DIR)/zen_ble_gatt_zc.c: ble/zen_ble_gatt.zc kernel/include/rtos.h
 	@echo "--- Transpiling Zen-C Native BLE L2CAP/ATT/GATT Server (ble/zen_ble_gatt.zc) to C ---"
 	$(ZC) transpile --freestanding ble/zen_ble_gatt.zc -Ikernel/include -o $(BUILD_DIR)/zen_ble_gatt_zc.c
 
+$(BUILD_DIR)/zen_ble_smp_zc.c: ble/zen_ble_smp.zc kernel/include/rtos.h
+	@mkdir -p $(BUILD_DIR)
+	@echo "--- Transpiling Zen-C Native BLE Security Manager (ble/zen_ble_smp.zc) to C ---"
+	$(ZC) transpile --freestanding ble/zen_ble_smp.zc -Ikernel/include -o $(BUILD_DIR)/zen_ble_smp_zc.c
+
 $(BUILD_DIR)/zen_kv_zc.c: storage/zen_kv.zc
 	@mkdir -p $(BUILD_DIR)
 	@echo "--- Transpiling Zen-C Dual-Bank Wear-Leveled NVS (storage/zen_kv.zc) to C ---"
@@ -292,6 +297,7 @@ $(BUILD_DIR)/zen_rtos_esp32c6_wifi.elf: kernel/rtos.c \
                                         $(BUILD_DIR)/zen_tls_zc.c \
                                         $(BUILD_DIR)/zen_ble_zc.c \
                                         $(BUILD_DIR)/zen_ble_gatt_zc.c \
+                                        $(BUILD_DIR)/zen_ble_smp_zc.c \
                                         $(BUILD_DIR)/zen_kv_zc.c \
                                         $(BUILD_DIR)/zen_fs_zc.c \
                                         app/main_zc.c

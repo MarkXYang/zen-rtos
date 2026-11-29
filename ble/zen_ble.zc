@@ -6,6 +6,7 @@
 import "rtos.h" as rtos;
 
 extern fn ble_drv_init() -> i32;
+extern fn ble_drv_read_bd_addr(out_mac: u8*) -> i32;
 extern fn ble_drv_set_evt_cb(cb: void*);
 extern fn ble_drv_set_acl_cb(cb: void*);
 extern fn ble_drv_hci_cmd_sync(opcode: u16, params: u8*, plen: u8,
@@ -13,6 +14,10 @@ extern fn ble_drv_hci_cmd_sync(opcode: u16, params: u8*, plen: u8,
 extern fn bsp_uart_puts(s: char*);
 extern fn zen_ble_rx_hci_acl(acl: u8*, len: u16);
 extern fn zen_ble_gatt_on_disconnect();
+extern fn zen_ble_smp_init();
+extern fn zen_ble_smp_on_ltk_req(conn_handle: u16, rand8: u8*, ediv: u16);
+extern fn zen_ble_smp_on_enc_change(conn_handle: u16, status: u8, enabled: u8);
+extern fn zen_ble_smp_on_disconnect();
 
 // HCI Opcodes (unique BLE_ prefix across Zen-C translation units)
 def BLE_HCI_DISCONNECT: u16          = 0x0406;
@@ -28,9 +33,11 @@ def BLE_HCI_LE_CREATE_CONN: u16      = 0x200D;
 def BLE_HCI_LE_CREATE_CANCEL: u16    = 0x200E;
 
 def BLE_EVT_DISCONN_COMPLETE: u8     = 0x05;
+def BLE_EVT_ENC_CHANGE: u8           = 0x08;
 def BLE_EVT_LE_META: u8              = 0x3E;
 def BLE_LE_SUB_CONN_COMPLETE: u8     = 0x01;
 def BLE_LE_SUB_ADV_REPORT: u8        = 0x02;
+def BLE_LE_SUB_LTK_REQ: u8           = 0x05;
 
 def BLE_SCAN_MAX: u32                = 16;
 
@@ -52,6 +59,7 @@ let g_ble_conn_handle: u16    = 0xFFFF;
 let g_ble_role: u8            = 1; // 0=Central, 1=Peripheral
 let g_ble_peer_type: u8       = 0;
 let g_ble_peer_addr: u8[6];
+let g_ble_local_addr: u8[6];
 let g_ble_adv_name: char[28];
 
 let g_ble_scan_cnt: u32       = 0;
@@ -230,13 +238,23 @@ fn zen_ble_rx_hci_evt(ev: u8*, len: u16) {
                 g_ble_adv_active = false;
                 bsp_uart_puts("\n[ble] Peer connected!\n");
             }
+        } else if sub == BLE_LE_SUB_LTK_REQ && len >= 15 {
+            // [evt(0), plen(1), sub(2), handle(3..4), rand8(5..12), ediv(13..14)]
+            let ch: u16   = (u16)ev[3] | ((u16)ev[4] << 8);
+            let ediv: u16 = (u16)ev[13] | ((u16)ev[14] << 8);
+            zen_ble_smp_on_ltk_req(ch, &ev[5], ediv);
         }
+    } else if evt_code == BLE_EVT_ENC_CHANGE && len >= 6 {
+        // [evt(0), plen(1), status(2), handle(3..4), enabled(5)]
+        let ch: u16 = (u16)ev[3] | ((u16)ev[4] << 8);
+        zen_ble_smp_on_enc_change(ch, ev[2], ev[5]);
     } else if evt_code == BLE_EVT_DISCONN_COMPLETE && len >= 6 {
         // [evt(0), plen(1), status(2), handle_lo(3), handle_hi(4), reason(5)]
         if ev[2] == (u8)0 {
             g_ble_connected   = false;
             g_ble_conn_handle = (u16)0xFFFF;
             zen_ble_gatt_on_disconnect();
+            zen_ble_smp_on_disconnect();
             let reason: u8 = ev[5];
             let hex: char* = "0123456789ABCDEF";
             let rstr: char[28];
@@ -281,6 +299,8 @@ fn zen_ble_init() -> i32 {
     let _r2: i32 = ble_hci_simple(BLE_HCI_LE_SET_EVT_MASK, &lmask[0], (u8)8);
 
     ble_copy_name(&g_ble_adv_name[0], 28, "ZenRTOS-C6");
+    let _mr: i32 = ble_drv_read_bd_addr(&g_ble_local_addr[0]);
+    zen_ble_smp_init();
     g_ble_host_ready = true;
     return 0;
 }
@@ -466,6 +486,16 @@ fn zen_ble_get_peer_addr(out_addr: u8*) {
     let i: usize = 0;
     while i < 6 {
         out_addr[i] = g_ble_peer_addr[i];
+        i = i + 1;
+    }
+}
+
+@used
+fn zen_ble_get_local_addr(out_addr: u8*) {
+    if out_addr == (u8*)0 { return; }
+    let i: usize = 0;
+    while i < 6 {
+        out_addr[i] = g_ble_local_addr[i];
         i = i + 1;
     }
 }

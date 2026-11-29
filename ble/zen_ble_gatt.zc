@@ -7,9 +7,13 @@ extern fn ble_drv_acl_tx(acl: u8*, len: u16) -> i32;
 extern fn zen_ble_is_connected() -> bool;
 extern fn zen_ble_get_conn_handle() -> u16;
 extern fn zen_ble_get_adv_name() -> char*;
+extern fn zen_ble_smp_rx_pdu(conn_handle: u16, pdu: u8*, len: u16);
+extern fn zen_ble_is_encrypted() -> bool;
+extern fn zen_ble_get_require_enc() -> bool;
 
 // L2CAP & ATT Protocol Constants (unique GATT_/ATT_ prefixes)
 def GATT_L2CAP_CID_ATT: u16       = 0x0004;
+def GATT_L2CAP_CID_SMP: u16       = 0x0006;
 def GATT_ATT_DEFAULT_MTU: u16     = 23;
 def GATT_ATT_MAX_MTU: u16         = 247;
 
@@ -37,6 +41,7 @@ def ATT_ERR_REQ_NOT_SUPP: u8      = 0x06;
 def ATT_ERR_INVALID_OFFSET: u8    = 0x07;
 def ATT_ERR_ATTR_NOT_FOUND: u8    = 0x0A;
 def ATT_ERR_INVALID_LEN: u8       = 0x0D;
+def ATT_ERR_INSUFFICIENT_ENC: u8  = 0x0F;
 
 // Fixed GATT Attribute Handles (0x0001 .. 0x0012)
 def GATT_H_GAP_SVC: u16           = 0x0001;
@@ -516,6 +521,14 @@ fn gatt_handle_write(conn_handle: u16, pdu: u8*, pdu_len: u16, send_rsp: bool) {
     let handle: u16 = gatt_rd16(&pdu[1]);
     let dlen: u16   = pdu_len - (u16)3;
 
+    // Enforce BLE link encryption if 'ble auth enc' is active
+    if zen_ble_get_require_enc() && !zen_ble_is_encrypted() {
+        if send_rsp {
+            gatt_send_error(conn_handle, ATT_OP_WRITE_REQ, handle, ATT_ERR_INSUFFICIENT_ENC);
+        }
+        return;
+    }
+
     if handle == GATT_H_NUS_TX_CCCD {
         if dlen != 2 {
             if send_rsp {
@@ -561,10 +574,14 @@ fn zen_ble_rx_hci_acl(acl: u8*, len: u16) {
     let l2cap_len: u16   = gatt_rd16(&acl[4]);
     let l2cap_cid: u16   = gatt_rd16(&acl[6]);
 
-    if l2cap_cid != GATT_L2CAP_CID_ATT {
+    if acl_len < 4 || l2cap_len == 0 || (u16)(8 + l2cap_len) > len {
         return;
     }
-    if acl_len < 4 || l2cap_len == 0 || (u16)(8 + l2cap_len) > len {
+    if l2cap_cid == GATT_L2CAP_CID_SMP {
+        zen_ble_smp_rx_pdu(conn_handle, &acl[8], l2cap_len);
+        return;
+    }
+    if l2cap_cid != GATT_L2CAP_CID_ATT {
         return;
     }
 

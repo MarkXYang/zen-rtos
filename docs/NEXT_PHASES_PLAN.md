@@ -3,7 +3,7 @@
 This document outlines the architecture, ESP32-C6 hardware/ROM integration, flash memory layout, and phased implementation plan for the next four major subsystems in **ZenRTOS**:
 
 1. **Phase 10 — `ZenKV` & `ZenFS`** ✅ *(Completed & Hardware-Verified — see [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md))*: XIP-Safe Flash HAL, Wear-Leveled Key-Value NVS, Lightweight Flash Filesystem, and Saved Wi-Fi Reconnect.
-2. **Phase 11 — `ZenSMP`**: BLE 5.3 Security Manager (L2CAP `CID 0x0006` LE Pairing, AES-CMAC, Link Encryption, and NVS Bond Persistence).
+2. **Phase 11 — `ZenSMP`** ✅ *(Completed & Hardware-Verified — see [BLE_SMP_ARCHITECTURE.md](BLE_SMP_ARCHITECTURE.md))*: BLE 5.3 Security Manager (L2CAP `CID 0x0006` LE Pairing, AES-CMAC, Hardware AES-CCM Link Encryption, and `ZenKV` Bond Persistence across Reset).
 3. **Phase 12 — `ZenOTA`**: Zero-Brick Streaming Firmware Updates over TLS 1.3 HTTPS & LAN HTTP Dashboard with SHA-256 Verification.
 4. **Phase 13 — `Zen154`**: Bare-Metal IEEE 802.15.4-2015 Radio Driver (250 kbps O-QPSK Channels 11–26) + 6LoWPAN IPv6 Mesh & Border Router.
 

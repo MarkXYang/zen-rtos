@@ -191,6 +191,12 @@ extern fn zen_ble_gattc_discover_services(out_start: u16*, out_end: u16*,
                                           out_uuid16: u16*, max_svcs: u32, timeout_ms: u32) -> i32;
 extern fn zen_ble_gattc_set_notify_cb(cb: void*);
 extern fn zen_ble_gattc_notify_rx_count() -> u32;
+extern fn zen_ble_is_encrypted() -> bool;
+extern fn zen_ble_set_require_enc(req: bool);
+extern fn zen_ble_get_require_enc() -> bool;
+extern fn zen_ble_bond_count() -> u32;
+extern fn zen_ble_bond_get_entry(idx: u32, out_addr: u8*, out_type: u8*, out_ediv: u16*) -> bool;
+extern fn zen_ble_bond_clear_all() -> i32;
 
 let g_ble_prov_ready: bool = false;
 let g_ble_prov_ssid: char[33];
@@ -2298,6 +2304,45 @@ fn cmd_ble(cmd: char*) {
         bsp_uart_puts("\n");
         return;
     }
+    if wifi_starts_with(cmd, "ble bonds") {
+        let cnt: u32 = zen_ble_bond_count();
+        bsp_uart_puts("[ble-smp] Saved bonds (");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts(" / 4):\n");
+        let i: u32 = 0;
+        while i < cnt {
+            let addr: u8[6];
+            let atype: u8 = 0;
+            let ediv: u16 = 0;
+            if zen_ble_bond_get_entry(i, &addr[0], &atype, &ediv) {
+                bsp_uart_puts("  ");
+                wifi_put_mac_raw(&addr[0]);
+                if atype == 0 { bsp_uart_puts(" (public)  EDIV=0x"); } else { bsp_uart_puts(" (random)  EDIV=0x"); }
+                ble_put_hex16(ediv);
+                bsp_uart_puts("\n");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ble unbond") {
+        let _r: i32 = zen_ble_bond_clear_all();
+        bsp_uart_puts("[ble-smp] All BLE bonds cleared from ZenKV NVS.\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "ble auth") {
+        if wifi_starts_with(cmd, "ble auth enc") {
+            zen_ble_set_require_enc(true);
+            bsp_uart_puts("[ble-smp] GATT write security: ENCRYPTED REQUIRED (triggers pairing).\n");
+        } else if wifi_starts_with(cmd, "ble auth open") {
+            zen_ble_set_require_enc(false);
+            bsp_uart_puts("[ble-smp] GATT write security: OPEN.\n");
+        } else {
+            bsp_uart_puts("[ble-smp] GATT write security: ");
+            if zen_ble_get_require_enc() { bsp_uart_puts("ENCRYPTED REQUIRED\n"); } else { bsp_uart_puts("OPEN\n"); }
+        }
+        return;
+    }
     if wifi_starts_with(cmd, "ble status") || cmd[3] == '\0' {
         if !ble_drv_is_inited() {
             bsp_uart_puts("[ble] Controller IDLE (run 'ble init').\n");
@@ -2333,6 +2378,12 @@ fn cmd_ble(cmd: char*) {
         bsp_uart_putdec(zen_ble_nus_rx_count());
         bsp_uart_puts(" tx=");
         bsp_uart_putdec(zen_ble_nus_tx_count());
+        bsp_uart_puts("\n[ble] Security: ");
+        if zen_ble_is_encrypted() { bsp_uart_puts("ENCRYPTED (AES-CCM)"); } else { bsp_uart_puts("OPEN"); }
+        bsp_uart_puts(" | Policy=");
+        if zen_ble_get_require_enc() { bsp_uart_puts("ENC"); } else { bsp_uart_puts("OPEN"); }
+        bsp_uart_puts(" | Bonds=");
+        bsp_uart_putdec(zen_ble_bond_count());
         bsp_uart_puts("\n[ble] HCI     : ");
         bsp_uart_putdec(ble_drv_evt_count());
         bsp_uart_puts(" evt rx | ");

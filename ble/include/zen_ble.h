@@ -57,6 +57,29 @@ int32_t     zen_ble_gattc_discover_services(uint16_t *out_start, uint16_t *out_e
 void        zen_ble_gattc_set_notify_cb(void *cb);
 uint32_t    zen_ble_gattc_notify_rx_count(void);
 
+// Phase 11: ZenSMP (BLE 5.3 Security Manager, AES-CMAC, Link Encryption & NVS Bonds)
+void        zen_ble_smp_init(void);
+void        zen_ble_smp_rx_pdu(uint16_t conn_handle, const uint8_t *pdu, uint16_t len);
+void        zen_ble_smp_on_ltk_req(uint16_t conn_handle, const uint8_t rand8[8], uint16_t ediv);
+void        zen_ble_smp_on_enc_change(uint16_t conn_handle, uint8_t status, uint8_t enabled);
+void        zen_ble_smp_on_disconnect(void);
+bool        zen_ble_is_encrypted(void);
+void        zen_ble_set_require_enc(bool req);
+bool        zen_ble_get_require_enc(void);
+uint32_t    zen_ble_bond_count(void);
+bool        zen_ble_bond_get_entry(uint32_t idx, uint8_t out_addr[6], uint8_t *out_type, uint16_t *out_ediv);
+int32_t     zen_ble_bond_clear_all(void);
+
+// Exported SMP Cryptographic Primitives (MSB-first, verified against BT Core Spec & RFC 4493)
+void        zen_ble_smp_c1(const uint8_t k[16], const uint8_t r[16],
+                           const uint8_t preq[7], const uint8_t pres[7],
+                           uint8_t iat, uint8_t rat,
+                           const uint8_t ia[6], const uint8_t ra[6], uint8_t out[16]);
+void        zen_ble_smp_s1(const uint8_t k[16], const uint8_t r1[16],
+                           const uint8_t r2[16], uint8_t out[16]);
+void        zen_ble_smp_aes_cmac(const uint8_t key[16], const uint8_t *msg,
+                                 size_t len, uint8_t out[16]);
+
 #ifdef __cplusplus
 }
 #endif

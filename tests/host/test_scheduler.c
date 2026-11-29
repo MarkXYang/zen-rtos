@@ -1840,8 +1840,24 @@ static uint8_t  g_mock_ble_last_acl_tx[260];
 static uint16_t g_mock_ble_last_acl_tx_len = 0;
 static uint32_t g_mock_ble_acl_tx_count = 0;
 static bool     g_mock_ble_central_mode = false;
+static uint16_t g_mock_ble_async_op = 0;
+static uint8_t  g_mock_ble_async_params[32];
+static uint8_t  g_mock_ble_async_plen = 0;
 
 int32_t ble_drv_init(void) { return 0; }
+int32_t ble_drv_read_bd_addr(uint8_t out_mac[6]) {
+    static const uint8_t local[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA6 };
+    memcpy(out_mac, local, 6);
+    return 0;
+}
+int32_t ble_drv_hci_cmd_async(uint16_t opcode, const uint8_t *params, uint8_t plen) {
+    g_mock_ble_async_op = opcode;
+    g_mock_ble_async_plen = (plen <= sizeof(g_mock_ble_async_params)) ? plen : (uint8_t)sizeof(g_mock_ble_async_params);
+    if (params && g_mock_ble_async_plen > 0) {
+        memcpy(g_mock_ble_async_params, params, g_mock_ble_async_plen);
+    }
+    return 0;
+}
 void ble_drv_set_evt_cb(void *cb) {
     g_mock_ble_evt_cb = (void (*)(const uint8_t *, uint16_t))cb;
 }
@@ -2328,6 +2344,134 @@ static void test_zen_kv_and_zen_fs(void) {
     printf("          ZenKV wear-leveled compaction/CRC-32 & ZenFS verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 29: ZenSMP Crypto Vectors (c1, s1, RFC 4493 AES-CMAC) & Bonding
+// -------------------------------------------------------------------------
+static void inject_mock_smp(uint16_t conn_h, const uint8_t *pdu, uint16_t pdu_len) {
+    uint8_t acl[64];
+    uint16_t l2cap_total = (uint16_t)(pdu_len + 4);
+    acl[0] = (uint8_t)(conn_h & 0xFF);
+    acl[1] = (uint8_t)((conn_h >> 8) & 0x0F);
+    acl[2] = (uint8_t)(l2cap_total & 0xFF);
+    acl[3] = (uint8_t)(l2cap_total >> 8);
+    acl[4] = (uint8_t)(pdu_len & 0xFF);
+    acl[5] = (uint8_t)(pdu_len >> 8);
+    acl[6] = 0x06; acl[7] = 0x00; // CID = 0x0006 (SMP)
+    memcpy(acl + 8, pdu, pdu_len);
+    g_mock_ble_last_acl_tx_len = 0;
+    g_mock_ble_acl_cb(acl, (uint16_t)(8 + pdu_len));
+}
+
+static void test_zen_ble_smp_crypto_pairing_and_bonding(void) {
+    printf("[TEST 29] Verifying ZenSMP c1/s1/AES-CMAC vectors, pairing & NVS bonds...\n");
+
+    // 1. BT Core Spec Vol 3 Part H §D.2 c1 test vector
+    uint8_t zero16[16] = {0};
+    uint8_t r_vec[16]  = { 0x57,0x83,0xd5,0x21,0x56,0xad,0x6f,0x0e,0x63,0x88,0x27,0x4e,0xc6,0x70,0x2e,0xe0 };
+    uint8_t ia_vec[6]  = { 0xa1,0xa2,0xa3,0xa4,0xa5,0xa6 };
+    uint8_t ra_vec[6]  = { 0xb1,0xb2,0xb3,0xb4,0xb5,0xb6 };
+    uint8_t preq_v[7]  = { 0x07,0x07,0x10,0x00,0x00,0x01,0x01 };
+    uint8_t pres_v[7]  = { 0x05,0x00,0x08,0x00,0x00,0x03,0x02 };
+    uint8_t c1_exp[16] = { 0x1e,0x1e,0x3f,0xef,0x87,0x89,0x88,0xea,0xd2,0xa7,0x4d,0xc5,0xbe,0xf1,0x3b,0x86 };
+    uint8_t out[16];
+    zen_ble_smp_c1(zero16, r_vec, preq_v, pres_v, 0x01, 0x00, ia_vec, ra_vec, out);
+    assert(memcmp(out, c1_exp, 16) == 0);
+
+    // 2. BT Core Spec Vol 3 Part H §D.3 s1 test vector
+    uint8_t r1_vec[16] = { 0x00,0x0f,0x0e,0x0d,0x0c,0x0b,0x0a,0x09,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88 };
+    uint8_t r2_vec[16] = { 0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x00 };
+    uint8_t s1_exp[16] = { 0x9a,0x1f,0xe1,0xf0,0xe8,0xb0,0xf4,0x9b,0x5b,0x42,0x16,0xae,0x79,0x6d,0xa0,0x62 };
+    zen_ble_smp_s1(zero16, r1_vec, r2_vec, out);
+    assert(memcmp(out, s1_exp, 16) == 0);
+
+    // 3. RFC 4493 §4 AES-CMAC test vectors (0-byte and 16-byte)
+    uint8_t cmac_key[16]  = { 0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c };
+    uint8_t cmac_e0[16]   = { 0xbb,0x1d,0x69,0x29,0xe9,0x59,0x37,0x28,0x7f,0xa3,0x7d,0x12,0x9b,0x75,0x67,0x46 };
+    uint8_t cmac_m16[16]  = { 0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a };
+    uint8_t cmac_e16[16]  = { 0x07,0x0a,0x16,0xb4,0x6b,0x4d,0x41,0x44,0xf7,0x9b,0xdd,0x9d,0xd0,0x4a,0x28,0x7c };
+    zen_ble_smp_aes_cmac(cmac_key, NULL, 0, out);
+    assert(memcmp(out, cmac_e0, 16) == 0);
+    zen_ble_smp_aes_cmac(cmac_key, cmac_m16, 16, out);
+    assert(memcmp(out, cmac_e16, 16) == 0);
+
+    // 4. Full SMP Pairing -> STK -> Encryption Change -> LTK Bond in ZenKV -> Reboot Reconnect!
+    zen_ble_bond_clear_all();
+    assert(zen_ble_bond_count() == 0);
+
+    uint8_t conn_ev[] = {
+        0x3E, 19, 0x01, 0x00, 0x40, 0x00, 0x01, 0x00,
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x18, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00
+    };
+    g_mock_ble_evt_cb(conn_ev, sizeof(conn_ev));
+
+    // Enforce encryption policy -> unencrypted write must return ATT_ERR_INSUFFICIENT_ENC (0x0F)
+    zen_ble_set_require_enc(true);
+    uint8_t wr_unenc[] = { 0x12, 0x0F, 0x00, 'x' };
+    inject_mock_att(0x0040, wr_unenc, sizeof(wr_unenc));
+    assert(g_mock_ble_last_acl_tx[8] == 0x01 && g_mock_ble_last_acl_tx[12] == 0x0F);
+
+    // Pairing Request (Just Works + Bonding=1) -> Pairing Response
+    uint8_t preq_wire[7] = { 0x01, 0x03, 0x00, 0x01, 16, 0x00, 0x01 };
+    inject_mock_smp(0x0040, preq_wire, 7);
+    assert(g_mock_ble_last_acl_tx_len == 8 + 7 && g_mock_ble_last_acl_tx[8] == 0x02);
+    uint8_t pres_wire[7];
+    memcpy(pres_wire, &g_mock_ble_last_acl_tx[8], 7);
+
+    // Compute Mconfirm using preq/pres/local_addr/peer_addr
+    uint8_t preq_be[7], pres_be[7], mrand_be[16], mconf_be[16], mconf_wire[17];
+    for (int i = 0; i < 7; i++) { preq_be[i] = preq_wire[6 - i]; pres_be[i] = pres_wire[6 - i]; }
+    for (int i = 0; i < 16; i++) mrand_be[i] = (uint8_t)(0x10 + i);
+    uint8_t peer_mac[6]  = { 0xFF,0xEE,0xDD,0xCC,0xBB,0xAA };
+    uint8_t local_mac[6] = { 0x40,0x4C,0xCA,0x53,0xA2,0xA6 };
+    zen_ble_smp_c1(zero16, mrand_be, preq_be, pres_be, 0, 0, peer_mac, local_mac, mconf_be);
+    mconf_wire[0] = 0x03;
+    for (int i = 0; i < 16; i++) mconf_wire[1 + i] = mconf_be[15 - i];
+    inject_mock_smp(0x0040, mconf_wire, 17);
+    assert(g_mock_ble_last_acl_tx[8] == 0x03); // Sconfirm
+
+    // Send Mrand -> receive Srand
+    uint8_t mrand_wire[17];
+    mrand_wire[0] = 0x04;
+    for (int i = 0; i < 16; i++) mrand_wire[1 + i] = mrand_be[15 - i];
+    inject_mock_smp(0x0040, mrand_wire, 17);
+    assert(g_mock_ble_last_acl_tx[8] == 0x04); // Srand
+
+    // Controller requests LTK (EDIV=0, Rand=0) -> ZenSMP replies asynchronously with STK (0x201A)
+    g_mock_ble_async_op = 0;
+    uint8_t ltk_req_ev[15] = { 0x3E, 13, 0x05, 0x40, 0x00, 0,0,0,0,0,0,0,0, 0x00, 0x00 };
+    g_mock_ble_evt_cb(ltk_req_ev, sizeof(ltk_req_ev));
+    assert(g_mock_ble_async_op == 0x201A && g_mock_ble_async_plen == 18);
+
+    // Controller fires HCI Encryption Change (0x08, status=0, enabled=1) -> Bond saved in ZenKV!
+    uint8_t enc_ev[6] = { 0x08, 4, 0x00, 0x40, 0x00, 0x01 };
+    g_mock_ble_evt_cb(enc_ev, sizeof(enc_ev));
+    assert(zen_ble_is_encrypted());
+    assert(zen_ble_bond_count() == 1);
+    assert(g_mock_ble_last_acl_tx[8] == 0x07); // Last SMP PDU sent was Master Identification (EDIV + Rand)
+    uint16_t saved_ediv = (uint16_t)g_mock_ble_last_acl_tx[9] | ((uint16_t)g_mock_ble_last_acl_tx[10] << 8);
+    uint8_t  saved_rand[8];
+    memcpy(saved_rand, &g_mock_ble_last_acl_tx[11], 8);
+
+    // Simulate reboot: disconnect, reload ZenSMP bonds from ZenKV flash, reconnect & re-encrypt!
+    uint8_t disc_ev[] = { 0x05, 4, 0x00, 0x40, 0x00, 0x13 };
+    g_mock_ble_evt_cb(disc_ev, sizeof(disc_ev));
+    assert(!zen_ble_is_encrypted());
+    zen_ble_smp_init();
+    assert(zen_ble_bond_count() == 1);
+
+    g_mock_ble_async_op = 0;
+    uint8_t reconn_ltk[15] = { 0x3E, 13, 0x05, 0x40, 0x00,
+                               saved_rand[0],saved_rand[1],saved_rand[2],saved_rand[3],
+                               saved_rand[4],saved_rand[5],saved_rand[6],saved_rand[7],
+                               (uint8_t)(saved_ediv & 0xFF), (uint8_t)(saved_ediv >> 8) };
+    g_mock_ble_evt_cb(reconn_ltk, sizeof(reconn_ltk));
+    assert(g_mock_ble_async_op == 0x201A); // Replied with persisted LTK from ZenKV!
+    zen_ble_set_require_enc(false);
+
+    printf("          ZenSMP BT Core c1/s1, RFC 4493 AES-CMAC & NVS bonding verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -2361,9 +2505,10 @@ int main(void) {
     test_zen_ble_gatt_server_and_nus();
     test_zen_ble_central_and_gatt_client();
     test_zen_kv_and_zen_fs();
+    test_zen_ble_smp_crypto_pairing_and_bonding();
 
     printf("====================================================\n");
-    printf("  ALL 28 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 29 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }
