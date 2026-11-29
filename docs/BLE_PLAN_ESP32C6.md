@@ -1,5 +1,12 @@
 # ESP32-C6 Bluetooth Low Energy (BLE 5.3) Plan for ZenRTOS
 
+> [!NOTE]
+> **Status: COMPLETED & HARDWARE-VERIFIED (Phases B1–B4)**
+> - **Phase B1**: `libble_app.a` VHCI + NPL OSI bridge (`bsp/esp32c6/ble_osi.c`) — verified live (`HCI Reset`, `BD_ADDR`).
+> - **Phase B2**: Pure Zen-C HCI + GAP Scanner & Connectable Peripheral Advertiser (`ble/zen_ble.zc`, `TEST 25`) — verified live (`ble scan 5`, `ble adv on`).
+> - **Phase B3**: Pure Zen-C L2CAP + ATT + GATT Server + Nordic UART Service + BLE Wi-Fi Provisioning (`ble/zen_ble_gatt.zc`, `TEST 26`) — verified live with Linux BlueZ (`MTU=247`, full GATT discovery, NUS RX/TX notifications).
+> - **Phase B4**: Pure Zen-C GAP Central + ATT/GATT Client + Concurrent Wi-Fi/TLS 1.3 MQTTS BLE-to-Cloud Gateway (`TEST 27`) — verified live against Linux BlueZ & `broker.emqx.io:8883` (`135 KB` radio heap free, `687 KB` flash image).
+
 This document defines the architecture, hardware constraints, memory budget, and phased implementation plan for adding native **Bluetooth Low Energy (BLE 5.0 / 5.3)** support to **ZenRTOS** on the **Waveshare ESP32-C6-Pico** — running concurrently alongside our existing Wi-Fi 6, Dual-Stack IPv4/IPv6, HTTP/WS Dashboard, MQTT, and TLS 1.3 stacks.
 
 ---

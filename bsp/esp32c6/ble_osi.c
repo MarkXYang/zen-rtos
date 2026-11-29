@@ -656,9 +656,19 @@ static int ble_hci_evt_rx_cb(uint8_t *hci_ev, void *arg) {
     uint8_t evt_code = hci_ev[0];
     uint8_t plen     = hci_ev[1];
 
-    // HCI Command Complete Event (0x0E): [num_pkts, op_lo, op_hi, status, params...]
+    // HCI Command Complete (0x0E): [num_pkts, op_lo, op_hi, status, params...]
+    // HCI Command Status   (0x0F): [status, num_pkts, op_lo, op_hi]
+    bool is_cmd_rsp = false;
+    uint16_t op = 0;
     if (evt_code == 0x0EU && plen >= 4U) {
-        uint16_t op = (uint16_t)hci_ev[3] | ((uint16_t)hci_ev[4] << 8);
+        op = (uint16_t)hci_ev[3] | ((uint16_t)hci_ev[4] << 8);
+        is_cmd_rsp = true;
+    } else if (evt_code == 0x0FU && plen >= 4U) {
+        op = (uint16_t)hci_ev[4] | ((uint16_t)hci_ev[5] << 8);
+        is_cmd_rsp = true;
+    }
+
+    if (is_cmd_rsp) {
         if (op == g_hci_wait_opcode) {
             uint8_t copy = (plen + 2U < sizeof(g_hci_rsp_buf)) ? (uint8_t)(plen + 2U) : (uint8_t)sizeof(g_hci_rsp_buf);
             memcpy(g_hci_rsp_buf, hci_ev, copy);
@@ -804,6 +814,9 @@ int32_t ble_drv_init(void) {
 
     r_ble_hci_trans_cfg_hs(ble_hci_evt_rx_cb, NULL, ble_hci_acl_rx_cb, NULL);
     if (r_ble_controller_enable(1 /* ESP_BT_MODE_BLE */) != 0) return -7;
+
+    // Yield so the newly spawned ble_ll controller task runs and registers its LL HCI cmd callback
+    rtos_delay(50);
 
     g_ble_inited = true;
 

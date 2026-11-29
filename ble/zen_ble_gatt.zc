@@ -1,5 +1,7 @@
-// ZenBLE Phase B3: Pure Zen-C L2CAP + ATT + GATT Server + Nordic UART Service (NUS)
+// ZenBLE Phase B3/B4: Pure Zen-C L2CAP + ATT + GATT Server & Client + Nordic UART Service (NUS)
 // Zero external middleware, 100% static memory. Runs directly over ESP32-C6 VHCI ACL.
+
+import "rtos.h" as rtos;
 
 extern fn ble_drv_acl_tx(acl: u8*, len: u16) -> i32;
 extern fn zen_ble_is_connected() -> bool;
@@ -66,6 +68,13 @@ let g_gatt_nus_last_tx: u8[128];
 let g_gatt_nus_last_tx_len: u16   = 0;
 let g_gatt_acl_tx_buf: u8[260];
 let g_gatt_nus_rx_cb: void*       = (void*)0;
+
+// Phase B4: GATT Client (Central) state
+let g_gattc_rsp_ready: bool       = false;
+let g_gattc_rsp_len: u16          = 0;
+let g_gattc_rsp_buf: u8[252];
+let g_gattc_notify_cb: void*      = (void*)0;
+let g_gattc_notify_rx_cnt: u32    = 0;
 
 // Helpers: little-endian 16-bit read/write
 fn gatt_rd16(p: u8*) -> u16 {
@@ -578,6 +587,33 @@ fn zen_ble_rx_hci_acl(acl: u8*, len: u16) {
         gatt_handle_write(conn_handle, pdu, l2cap_len, true);
     } else if op == ATT_OP_WRITE_CMD {
         gatt_handle_write(conn_handle, pdu, l2cap_len, false);
+    } else if op == ATT_OP_ERROR_RSP || op == ATT_OP_EXCHANGE_MTU_RSP ||
+              op == ATT_OP_READ_RSP || op == ATT_OP_READ_BY_GRP_RSP ||
+              op == ATT_OP_READ_BY_TYPE_RSP || op == ATT_OP_FIND_INFO_RSP ||
+              op == ATT_OP_WRITE_RSP {
+        // Incoming ATT Client Response from remote GATT Server
+        let cp: u16 = l2cap_len;
+        if cp > (u16)252 { cp = (u16)252; }
+        let i: u16 = 0;
+        while i < cp {
+            g_gattc_rsp_buf[i] = pdu[i];
+            i = i + (u16)1;
+        }
+        g_gattc_rsp_len = cp;
+        g_gattc_rsp_ready = true;
+    } else if op == ATT_OP_HANDLE_NOTIFY && l2cap_len >= 3 {
+        // Incoming Handle Value Notification from remote peripheral
+        g_gattc_notify_rx_cnt = g_gattc_notify_rx_cnt + 1;
+        let _h: u16 = gatt_rd16(&pdu[1]);
+        let _d: u8* = &pdu[3];
+        let _dl: u16 = l2cap_len - (u16)3;
+        let _cb: void* = g_gattc_notify_cb;
+        if _cb != (void*)0 {
+            raw {
+                typedef void (*zen_ble_gattc_ntf_cb_t)(uint16_t, const uint8_t *, uint16_t);
+                ((zen_ble_gattc_ntf_cb_t)_cb)(_h, _d, _dl);
+            }
+        }
     } else {
         gatt_send_error(conn_handle, op, (u16)0, ATT_ERR_REQ_NOT_SUPP);
     }
@@ -647,4 +683,148 @@ fn zen_ble_nus_rx_count() -> u32 {
 @used
 fn zen_ble_nus_tx_count() -> u32 {
     return g_gatt_nus_tx_cnt;
+}
+
+// ===========================================================================
+// Phase B4: ATT + GATT Client (Central Role)
+// ===========================================================================
+fn gattc_wait_rsp(timeout_ms: u32) -> bool {
+    let start: u32 = rtos::rtos_get_tick();
+    while !g_gattc_rsp_ready {
+        if !zen_ble_is_connected() {
+            return false;
+        }
+        if (rtos::rtos_get_tick() - start) >= timeout_ms {
+            return false;
+        }
+        rtos::rtos_delay(5);
+    }
+    return true;
+}
+
+@used
+fn zen_ble_gattc_exchange_mtu(mtu: u16, timeout_ms: u32) -> i32 {
+    if !zen_ble_is_connected() { return -1; }
+    let req_mtu: u16 = mtu;
+    if req_mtu < GATT_ATT_DEFAULT_MTU { req_mtu = GATT_ATT_DEFAULT_MTU; }
+    if req_mtu > GATT_ATT_MAX_MTU { req_mtu = GATT_ATT_MAX_MTU; }
+    let req: u8[3];
+    req[0] = ATT_OP_EXCHANGE_MTU_REQ;
+    gatt_wr16(&req[1], req_mtu);
+    g_gattc_rsp_ready = false;
+    if gatt_send_att(zen_ble_get_conn_handle(), &req[0], (u16)3) != 0 { return -2; }
+    if !gattc_wait_rsp(timeout_ms) { return -3; }
+    if g_gattc_rsp_len >= 3 && g_gattc_rsp_buf[0] == ATT_OP_EXCHANGE_MTU_RSP {
+        let srv_mtu: u16 = gatt_rd16(&g_gattc_rsp_buf[1]);
+        if srv_mtu < req_mtu { req_mtu = srv_mtu; }
+        if req_mtu < GATT_ATT_DEFAULT_MTU { req_mtu = GATT_ATT_DEFAULT_MTU; }
+        g_gatt_mtu = req_mtu;
+        return (i32)g_gatt_mtu;
+    }
+    return -4;
+}
+
+@used
+fn zen_ble_gattc_read(handle: u16, out_buf: u8*, cap: u16, timeout_ms: u32) -> i32 {
+    if !zen_ble_is_connected() || handle == 0 { return -1; }
+    let req: u8[3];
+    req[0] = ATT_OP_READ_REQ;
+    gatt_wr16(&req[1], handle);
+    g_gattc_rsp_ready = false;
+    if gatt_send_att(zen_ble_get_conn_handle(), &req[0], (u16)3) != 0 { return -2; }
+    if !gattc_wait_rsp(timeout_ms) { return -3; }
+    if g_gattc_rsp_len >= 1 && g_gattc_rsp_buf[0] == ATT_OP_READ_RSP {
+        let n: u16 = g_gattc_rsp_len - (u16)1;
+        if n > cap { n = cap; }
+        let i: u16 = 0;
+        while i < n {
+            if out_buf != (u8*)0 { out_buf[i] = g_gattc_rsp_buf[1 + i]; }
+            i = i + (u16)1;
+        }
+        return (i32)n;
+    }
+    if g_gattc_rsp_len >= 5 && g_gattc_rsp_buf[0] == ATT_OP_ERROR_RSP {
+        return -100 - (i32)g_gattc_rsp_buf[4];
+    }
+    return -4;
+}
+
+@used
+fn zen_ble_gattc_write(handle: u16, data: u8*, len: u16, timeout_ms: u32) -> i32 {
+    if !zen_ble_is_connected() || handle == 0 || (len > 0 && data == (u8*)0) { return -1; }
+    let max_d: u16 = g_gatt_mtu - (u16)3;
+    let dlen: u16 = len;
+    if dlen > max_d { dlen = max_d; }
+    if dlen > (u16)240 { dlen = (u16)240; }
+
+    let req: u8[244];
+    req[0] = ATT_OP_WRITE_REQ;
+    gatt_wr16(&req[1], handle);
+    let i: u16 = 0;
+    while i < dlen {
+        req[3 + i] = data[i];
+        i = i + (u16)1;
+    }
+    g_gattc_rsp_ready = false;
+    if gatt_send_att(zen_ble_get_conn_handle(), &req[0], (u16)(3 + dlen)) != 0 { return -2; }
+    if !gattc_wait_rsp(timeout_ms) { return -3; }
+    if g_gattc_rsp_len >= 1 && g_gattc_rsp_buf[0] == ATT_OP_WRITE_RSP {
+        return 0;
+    }
+    if g_gattc_rsp_len >= 5 && g_gattc_rsp_buf[0] == ATT_OP_ERROR_RSP {
+        return -100 - (i32)g_gattc_rsp_buf[4];
+    }
+    return -4;
+}
+
+@used
+fn zen_ble_gattc_discover_services(out_start: u16*, out_end: u16*, out_uuid16: u16*,
+                                   max_svcs: u32, timeout_ms: u32) -> i32 {
+    if !zen_ble_is_connected() { return -1; }
+    let cnt: u32 = 0;
+    let cur_h: u16 = 1;
+    while cur_h > (u16)0 && cnt < max_svcs {
+        let req: u8[7];
+        req[0] = ATT_OP_READ_BY_GRP_REQ;
+        gatt_wr16(&req[1], cur_h);
+        gatt_wr16(&req[3], (u16)0xFFFF);
+        gatt_wr16(&req[5], (u16)0x2800);
+        g_gattc_rsp_ready = false;
+        if gatt_send_att(zen_ble_get_conn_handle(), &req[0], (u16)7) != 0 { break; }
+        if !gattc_wait_rsp(timeout_ms) { break; }
+        if g_gattc_rsp_len < 2 || g_gattc_rsp_buf[0] != ATT_OP_READ_BY_GRP_RSP {
+            break; // ATT_ERR_ATTR_NOT_FOUND or end of table
+        }
+        let item_len: u16 = (u16)g_gattc_rsp_buf[1];
+        if item_len < 6 { break; }
+        let pos: u16 = 2;
+        let last_end: u16 = cur_h;
+        while (u16)(pos + item_len) <= g_gattc_rsp_len && cnt < max_svcs {
+            let sh: u16 = gatt_rd16(&g_gattc_rsp_buf[pos]);
+            let eh: u16 = gatt_rd16(&g_gattc_rsp_buf[pos + 2]);
+            let u16v: u16 = (u16)0;
+            if item_len == 6 {
+                u16v = gatt_rd16(&g_gattc_rsp_buf[pos + 4]);
+            }
+            if out_start != (u16*)0 { out_start[cnt] = sh; }
+            if out_end != (u16*)0 { out_end[cnt] = eh; }
+            if out_uuid16 != (u16*)0 { out_uuid16[cnt] = u16v; }
+            cnt = cnt + 1;
+            last_end = eh;
+            pos = pos + item_len;
+        }
+        if last_end == (u16)0xFFFF { break; }
+        cur_h = last_end + (u16)1;
+    }
+    return (i32)cnt;
+}
+
+@used
+fn zen_ble_gattc_set_notify_cb(cb: void*) {
+    g_gattc_notify_cb = cb;
+}
+
+@used
+fn zen_ble_gattc_notify_rx_count() -> u32 {
+    return g_gattc_notify_rx_cnt;
 }

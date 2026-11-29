@@ -1838,6 +1838,7 @@ static uint8_t  g_mock_ble_last_adv_len = 0;
 static uint8_t  g_mock_ble_last_acl_tx[260];
 static uint16_t g_mock_ble_last_acl_tx_len = 0;
 static uint32_t g_mock_ble_acl_tx_count = 0;
+static bool     g_mock_ble_central_mode = false;
 
 int32_t ble_drv_init(void) { return 0; }
 void ble_drv_set_evt_cb(void *cb) {
@@ -1851,6 +1852,42 @@ int32_t ble_drv_acl_tx(const uint8_t *acl, uint16_t len) {
     memcpy(g_mock_ble_last_acl_tx, acl, len);
     g_mock_ble_last_acl_tx_len = len;
     g_mock_ble_acl_tx_count++;
+
+    if (g_mock_ble_central_mode && g_mock_ble_acl_cb && len >= 9) {
+        uint8_t op = acl[8];
+        uint8_t rsp[64];
+        uint16_t rlen = 0;
+        if (op == 0x02) { // Exchange MTU Req -> MTU Rsp (185)
+            rsp[0] = 0x03; rsp[1] = 185; rsp[2] = 0;
+            rlen = 3;
+        } else if (op == 0x10) { // Read By Group Type Req
+            uint16_t sh = (uint16_t)acl[9] | ((uint16_t)acl[10] << 8);
+            if (sh == 1) {
+                rsp[0] = 0x11; rsp[1] = 6;
+                rsp[2] = 0x01; rsp[3] = 0x00; rsp[4] = 0x05; rsp[5] = 0x00; rsp[6] = 0x0F; rsp[7] = 0x18; // Battery 0x180F
+                rlen = 8;
+            } else {
+                rsp[0] = 0x01; rsp[1] = 0x10; rsp[2] = (uint8_t)sh; rsp[3] = (uint8_t)(sh >> 8); rsp[4] = 0x0A;
+                rlen = 5;
+            }
+        } else if (op == 0x0A) { // Read Req -> "95%"
+            rsp[0] = 0x0B; rsp[1] = '9'; rsp[2] = '5'; rsp[3] = '%';
+            rlen = 4;
+        } else if (op == 0x12) { // Write Req -> Write Rsp
+            rsp[0] = 0x13;
+            rlen = 1;
+        }
+        if (rlen > 0) {
+            uint8_t pkt[80];
+            uint16_t l2 = (uint16_t)(rlen + 4);
+            pkt[0] = acl[0]; pkt[1] = acl[1];
+            pkt[2] = (uint8_t)(l2 & 0xFF); pkt[3] = (uint8_t)(l2 >> 8);
+            pkt[4] = (uint8_t)(rlen & 0xFF); pkt[5] = (uint8_t)(rlen >> 8);
+            pkt[6] = 0x04; pkt[7] = 0x00;
+            memcpy(pkt + 8, rsp, rlen);
+            g_mock_ble_acl_cb(pkt, (uint16_t)(8 + rlen));
+        }
+    }
     return 0;
 }
 int32_t ble_drv_hci_cmd_sync(uint16_t opcode, const uint8_t *params, uint8_t plen,
@@ -1867,12 +1904,30 @@ int32_t ble_drv_hci_cmd_sync(uint16_t opcode, const uint8_t *params, uint8_t ple
         }
     }
     if (rsp_out && rsp_cap >= 6) {
-        rsp_out[0] = 0x0E; // Command Complete
-        rsp_out[1] = 4;
-        rsp_out[2] = 1;
-        rsp_out[3] = (uint8_t)(opcode & 0xFF);
-        rsp_out[4] = (uint8_t)((opcode >> 8) & 0xFF);
-        rsp_out[5] = 0x00; // Status: Success
+        if (opcode == 0x200D || opcode == 0x0406) {
+            rsp_out[0] = 0x0F; // Command Status
+            rsp_out[1] = 4;
+            rsp_out[2] = 0x00; // Status: Success
+            rsp_out[3] = 1;
+            rsp_out[4] = (uint8_t)(opcode & 0xFF);
+            rsp_out[5] = (uint8_t)((opcode >> 8) & 0xFF);
+        } else {
+            rsp_out[0] = 0x0E; // Command Complete
+            rsp_out[1] = 4;
+            rsp_out[2] = 1;
+            rsp_out[3] = (uint8_t)(opcode & 0xFF);
+            rsp_out[4] = (uint8_t)((opcode >> 8) & 0xFF);
+            rsp_out[5] = 0x00; // Status: Success
+        }
+    }
+    if (opcode == 0x200D && g_mock_ble_central_mode && g_mock_ble_evt_cb) {
+        // Immediately deliver LE Connection Complete (Central role=0, handle=0x0041)
+        uint8_t cev[] = {
+            0x3E, 19, 0x01, 0x00, 0x41, 0x00, 0x00, 0x00,
+            0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+            0x18, 0x00, 0x00, 0x00, 0x90, 0x01, 0x00
+        };
+        g_mock_ble_evt_cb(cev, sizeof(cev));
     }
     return 6;
 }
@@ -2113,6 +2168,65 @@ static void test_zen_ble_gatt_server_and_nus(void) {
     printf("          ZenBLE L2CAP/ATT/GATT Server & NUS verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 27: ZenBLE GAP Central & ATT/GATT Client (Phase B4)
+// -------------------------------------------------------------------------
+static uint16_t g_mock_gattc_ntf_h = 0;
+static char     g_mock_gattc_ntf_val[32];
+
+static void mock_gattc_notify_cb(uint16_t handle, const uint8_t *data, uint16_t len) {
+    g_mock_gattc_ntf_h = handle;
+    if (len >= sizeof(g_mock_gattc_ntf_val)) len = (uint16_t)(sizeof(g_mock_gattc_ntf_val) - 1);
+    memcpy(g_mock_gattc_ntf_val, data, len);
+    g_mock_gattc_ntf_val[len] = '\0';
+}
+
+static void test_zen_ble_central_and_gatt_client(void) {
+    printf("[TEST 27] Verifying ZenBLE GAP Central connect, GATT Client & Notify RX...\n");
+    g_mock_ble_central_mode = true;
+    g_mock_ble_cmd_count = 0;
+    zen_ble_gattc_set_notify_cb((void *)mock_gattc_notify_cb);
+
+    uint8_t sensor_mac[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    assert(zen_ble_connect(sensor_mac, 0, 100) == 0);
+    assert(zen_ble_is_connected());
+    assert(zen_ble_get_role() == 0); // Central
+    assert(zen_ble_get_conn_handle() == 0x0041);
+
+    // 1. Exchange MTU -> server caps at 185
+    assert(zen_ble_gattc_exchange_mtu(247, 100) == 185);
+    assert(zen_ble_gatt_get_mtu() == 185);
+
+    // 2. Discover Primary Services -> Battery Service (0x180F, 0x0001..0x0005)
+    uint16_t sh[4], eh[4], uu[4];
+    int32_t scnt = zen_ble_gattc_discover_services(sh, eh, uu, 4, 100);
+    assert(scnt == 1);
+    assert(sh[0] == 1 && eh[0] == 5 && uu[0] == 0x180F);
+
+    // 3. Read Characteristic -> "95%"
+    uint8_t rbuf[16];
+    int32_t rlen = zen_ble_gattc_read(0x0003, rbuf, sizeof(rbuf), 100);
+    assert(rlen == 3 && memcmp(rbuf, "95%", 3) == 0);
+
+    // 4. Write Characteristic -> ATT Write Response (0)
+    assert(zen_ble_gattc_write(0x0004, (const uint8_t *)"\x01\x00", 2, 100) == 0);
+
+    // 5. Async Handle Value Notification from remote sensor ("T=24.5C")
+    uint8_t ntf_pdu[] = { 0x1B, 0x03, 0x00, 'T','=','2','4','.','5','C' };
+    inject_mock_att(0x0041, ntf_pdu, sizeof(ntf_pdu));
+    assert(g_mock_gattc_ntf_h == 0x0003);
+    assert(strcmp(g_mock_gattc_ntf_val, "T=24.5C") == 0);
+    assert(zen_ble_gattc_notify_rx_count() == 1);
+
+    // 6. Disconnect -> HCI 0x0406
+    g_mock_ble_cmd_count = 0;
+    assert(zen_ble_disconnect() == 0);
+    assert(g_mock_ble_cmd_count == 1 && g_mock_ble_opcodes[0] == 0x0406);
+    g_mock_ble_central_mode = false;
+
+    printf("          ZenBLE GAP Central & GATT Client verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -2144,9 +2258,10 @@ int main(void) {
     test_zen_tls13_handshake_and_https();
     test_zen_ble_hci_gap_scan_and_adv();
     test_zen_ble_gatt_server_and_nus();
+    test_zen_ble_central_and_gatt_client();
 
     printf("====================================================\n");
-    printf("  ALL 26 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 27 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }
