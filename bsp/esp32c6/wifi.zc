@@ -225,6 +225,14 @@ extern fn zen_fs_remove(name: char*) -> i32;
 extern fn zen_fs_count() -> u32;
 extern fn zen_fs_get_entry(idx: u32, out_name: char*, cap: usize, out_size: u32*) -> bool;
 
+// ZenOTA Phase 12 Streaming OTA API (ota/zen_ota.zc)
+extern fn zen_ota_verify_staged(out_size: u32*, out_sha256: u8*) -> bool;
+extern fn zen_ota_apply() -> i32;
+extern fn zen_ota_fetch(use_tls: bool, host: char*, port: u16,
+                        path: char*, expected_sha256_hex: char*, timeout_ms: u32) -> i32;
+extern fn zen_ota_get_last_sha256(out_sha256: u8*);
+extern fn zen_ota_get_last_size() -> u32;
+
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
 
@@ -2601,9 +2609,109 @@ fn cmd_fs(cmd: char*) {
     bsp_uart_puts("Usage: fs [ls | write <name> <text> | cat <name> | rm <name> | df | format]\n");
 }
 
+fn ota_put_sha256(sha: u8*) {
+    let hex: char* = "0123456789abcdef";
+    let i: usize = 0;
+    while i < 32 {
+        bsp_uart_putc(hex[(sha[i] >> 4) & (u8)0xF]);
+        bsp_uart_putc(hex[sha[i] & (u8)0xF]);
+        i = i + 1;
+    }
+}
+
+fn cmd_ota(cmd: char*) {
+    if wifi_starts_with(cmd, "ota status") || wifi_starts_with(cmd, "ota verify") || cmd[3] == '\0' {
+        let sz: u32 = 0;
+        let sha: u8[32];
+        if zen_ota_verify_staged(&sz, &sha[0]) {
+            bsp_uart_puts("[ota] Slot B  : VERIFIED READY (");
+            bsp_uart_putdec(sz);
+            bsp_uart_puts(" B @ 0x180000)\n[ota] SHA-256 : ");
+            ota_put_sha256(&sha[0]);
+            bsp_uart_puts("\n[ota] Action  : Run 'ota apply' to install & reboot.\n");
+        } else {
+            bsp_uart_puts("[ota] Slot B  : EMPTY / UNVERIFIED (run 'ota fetch <http|https> <host> <port> <path> [sha256]')\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ota apply") {
+        bsp_uart_puts("[ota] Re-verifying Slot B SHA-256 and committing to Slot A...\n");
+        let rc: i32 = zen_ota_apply();
+        bsp_uart_puts("[ota] Apply failed (err=");
+        wifi_put_i32(rc);
+        bsp_uart_puts(") - Slot B not valid or corrupt.\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "ota fetch ") {
+        if !zen_net_is_up() {
+            bsp_uart_puts("Network interface is DOWN.\n");
+            return;
+        }
+        let arg: char* = &cmd[10];
+        let proto: char[16];
+        if wifi_copy_token(arg, &proto[0], 16) == 0 {
+            bsp_uart_puts("Usage: ota fetch <http|https> <host> <port> <path> [sha256]\n");
+            return;
+        }
+        let use_tls: bool = wifi_starts_with(&proto[0], "https");
+        let p_host: char* = wifi_skip_token(arg);
+        let host: char[64];
+        if wifi_copy_token(p_host, &host[0], 64) == 0 {
+            bsp_uart_puts("Usage: ota fetch <http|https> <host> <port> <path> [sha256]\n");
+            return;
+        }
+        let p_port: char* = wifi_skip_token(p_host);
+        let port_tok: char[16];
+        let port: u32 = 80;
+        if use_tls { port = 443; }
+        if wifi_copy_token(p_port, &port_tok[0], 16) == 0 || !wifi_parse_u32(&port_tok[0], &port) {
+            bsp_uart_puts("Usage: ota fetch <http|https> <host> <port> <path> [sha256]\n");
+            return;
+        }
+        let p_path: char* = wifi_skip_token(p_port);
+        let path: char[64];
+        if wifi_copy_token(p_path, &path[0], 64) == 0 {
+            bsp_uart_puts("Usage: ota fetch <http|https> <host> <port> <path> [sha256]\n");
+            return;
+        }
+        let p_sha: char* = wifi_skip_token(p_path);
+        let exp_sha: char[72];
+        let exp_ptr: char* = (char*)0;
+        if p_sha[0] != '\0' && wifi_copy_token(p_sha, &exp_sha[0], 72) == 64 {
+            exp_ptr = &exp_sha[0];
+        }
+
+        bsp_uart_puts("[ota] Streaming firmware from ");
+        bsp_uart_puts(&host[0]);
+        bsp_uart_puts(&path[0]);
+        bsp_uart_puts(" -> Slot B (0x180000) ");
+        let rc: i32 = zen_ota_fetch(use_tls, &host[0], (u16)port, &path[0], exp_ptr, 8000);
+        bsp_uart_puts("\n");
+        if rc == 0 {
+            let sha: u8[32];
+            zen_ota_get_last_sha256(&sha[0]);
+            bsp_uart_puts("[ota] STAGED & VERIFIED (");
+            bsp_uart_putdec(zen_ota_get_last_size());
+            bsp_uart_puts(" B)\n[ota] SHA-256: ");
+            ota_put_sha256(&sha[0]);
+            bsp_uart_puts("\n[ota] Run 'ota apply' to flash Slot A and reboot!\n");
+        } else {
+            bsp_uart_puts("[ota] Fetch/Verify FAILED (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(") - Slot A untouched.\n");
+        }
+        return;
+    }
+    bsp_uart_puts("Usage: ota [status | verify | fetch <http|https> <host> <port> <path> [sha256] | apply]\n");
+}
+
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell
 @used
 fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if wifi_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
+        cmd_ota(cmd);
+        return true;
+    }
     if wifi_starts_with(cmd, "kv") && (cmd[2] == '\0' || cmd[2] == ' ') {
         cmd_kv(cmd);
         return true;

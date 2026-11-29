@@ -17,9 +17,12 @@ extern int      esp_rom_spiflash_write(uint32_t dest_addr, const uint32_t *src, 
 extern int      esp_rom_spiflash_read(uint32_t src_addr, uint32_t *dest, int32_t len);
 extern uint32_t Cache_Suspend_ICache(void);
 extern void     Cache_Resume_ICache(uint32_t val);
+extern void     esp_rom_software_reset_system(void);
 
 // Safety bounds: protect Active XIP Slot A (0x000000..0x17FFFF)
 #define ZEN_FLASH_SAFE_MIN   0x180000UL
+#define ZEN_FLASH_SLOT_B     0x180000UL
+#define ZEN_FLASH_SLOT_MAX   0x180000UL // 1.5 MB max firmware image
 #define ZEN_FLASH_TOTAL_SIZE 0x400000UL
 #define ZEN_FLASH_SECTOR_SZ  4096UL
 
@@ -127,5 +130,30 @@ int32_t bsp_flash_read(uint32_t addr, uint8_t *dst, uint32_t len) {
         for (uint32_t i = 0; i < chunk; i++) dst[off + i] = tmp_b[lead + i];
         off += chunk;
     }
+    return 0;
+}
+
+// Static 4 KB HP SRAM sector buffer for atomic .iram1 OTA commit
+static uint32_t s_ota_iram_buf[1024];
+
+// Atomic .iram1 OTA Committer: copies verified Slot B (0x180000) -> Slot A (0x000000) & reboots!
+// Never returns to Flash XIP once Cache_Suspend_ICache() is invoked.
+IRAM_FN int32_t bsp_ota_commit_and_reboot(uint32_t image_size) {
+    if (image_size < 64UL || image_size > ZEN_FLASH_SLOT_MAX) {
+        return -1;
+    }
+    (void)flash_irq_disable();
+    (void)Cache_Suspend_ICache();
+    flash_ensure_config_iram();
+
+    uint32_t aligned_size = (image_size + ZEN_FLASH_SECTOR_SZ - 1UL) & ~(ZEN_FLASH_SECTOR_SZ - 1UL);
+    for (uint32_t off = 0; off < aligned_size; off += ZEN_FLASH_SECTOR_SZ) {
+        (void)esp_rom_spiflash_read(ZEN_FLASH_SLOT_B + off, s_ota_iram_buf, (int32_t)ZEN_FLASH_SECTOR_SZ);
+        (void)esp_rom_spiflash_erase_sector(off / ZEN_FLASH_SECTOR_SZ);
+        (void)esp_rom_spiflash_write(off, s_ota_iram_buf, (int32_t)ZEN_FLASH_SECTOR_SZ);
+    }
+
+    esp_rom_software_reset_system();
+    while (1) { __asm__ volatile("wfi"); }
     return 0;
 }

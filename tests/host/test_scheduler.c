@@ -16,6 +16,7 @@
 #include "zen_tls.h"
 #include "zen_ble.h"
 #include "zen_storage.h"
+#include "zen_ota.h"
 
 static uint32_t g_test_led_toggles = 0;
 void bsp_uart_puts(const char *s) { (void)s; }
@@ -2247,9 +2248,18 @@ static void test_zen_ble_central_and_gatt_client(void) {
 // -------------------------------------------------------------------------
 // Test 28: ZenKV Dual-Bank Wear-Leveled NVS & ZenFS Flash Filesystem
 // -------------------------------------------------------------------------
-#define MOCK_FLASH_BASE 0x300000UL
-#define MOCK_FLASH_SIZE 0x100000UL // 1 MB (0x300000..0x3FFFFF)
+#define MOCK_FLASH_BASE 0x180000UL
+#define MOCK_FLASH_SIZE 0x280000UL // 2.5 MB (Slot B 0x180000..0x2FFFFF + ZenFS + ZenKV)
 static uint8_t g_mock_flash[MOCK_FLASH_SIZE];
+static uint8_t g_mock_slot_a[16384];
+static uint32_t g_mock_ota_committed_size = 0;
+
+int32_t bsp_ota_commit_and_reboot(uint32_t image_size) {
+    if (image_size > sizeof(g_mock_slot_a)) return -1;
+    memcpy(g_mock_slot_a, &g_mock_flash[ZEN_OTA_SLOT_B_ADDR - MOCK_FLASH_BASE], image_size);
+    g_mock_ota_committed_size = image_size;
+    return 0;
+}
 
 int32_t bsp_flash_erase_sector(uint32_t addr) {
     if (addr < MOCK_FLASH_BASE || (addr + 4096UL) > (MOCK_FLASH_BASE + MOCK_FLASH_SIZE)) return -1;
@@ -2332,7 +2342,7 @@ static void test_zen_kv_and_zen_fs(void) {
     assert(fn == (int32_t)strlen(doc) && memcmp(fbuf, doc, strlen(doc)) == 0);
 
     // Flip 1 bit in flash payload -> remount must reject corrupted file via CRC-32
-    g_mock_flash[0x0000 + 64] ^= 0x01;
+    g_mock_flash[(ZEN_FLASH_FS_BASE - MOCK_FLASH_BASE) + 64] ^= 0x01;
     assert(zen_fs_init() == 0);
     assert(zen_fs_count() == 0);
 
@@ -2472,6 +2482,81 @@ static void test_zen_ble_smp_crypto_pairing_and_bonding(void) {
     printf("          ZenSMP BT Core c1/s1, RFC 4493 AES-CMAC & NVS bonding verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 30: ZenOTA Streaming Slot B Staging, SHA-256 Verify & Atomic Commit
+// -------------------------------------------------------------------------
+static void test_zen_ota_streaming_verify_and_commit(void) {
+    printf("[TEST 30] Verifying ZenOTA streaming staging, SHA-256 & atomic commit...\n");
+
+    // 1. Reject invalid Direct-Boot header magic
+    uint8_t bad_fw[128];
+    memset(bad_fw, 0xAA, sizeof(bad_fw));
+    assert(zen_ota_begin() == 0);
+    assert(zen_ota_write(bad_fw, sizeof(bad_fw)) == 0);
+    assert(zen_ota_finish(NULL) == -10);
+
+    // 2. Build valid 10,000-byte Direct-Boot firmware image
+    static uint8_t fw[10000];
+    uint32_t magic = 0xAEDB041DUL;
+    memcpy(fw + 0, &magic, 4);
+    memcpy(fw + 4, &magic, 4);
+    for (uint32_t i = 8; i < sizeof(fw); i++) {
+        fw[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+    }
+    uint8_t expected_sha[32];
+    zen_sha256(fw, sizeof(fw), expected_sha);
+    char exp_hex[65];
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        exp_hex[i * 2]     = hx[expected_sha[i] >> 4];
+        exp_hex[i * 2 + 1] = hx[expected_sha[i] & 0xF];
+    }
+    exp_hex[64] = '\0';
+
+    // 3. Reject wrong expected SHA-256
+    char wrong_hex[65];
+    memcpy(wrong_hex, exp_hex, 65);
+    wrong_hex[0] = (wrong_hex[0] == '0') ? '1' : '0';
+    assert(zen_ota_begin() == 0);
+    assert(zen_ota_write(fw, sizeof(fw)) == 0);
+    assert(zen_ota_finish(wrong_hex) == -12);
+
+    // 4. Stream valid firmware in irregular chunks (513, 1024, 777 B) -> verify SHA-256
+    assert(zen_ota_begin() == 0);
+    uint32_t off = 0;
+    const uint32_t steps[3] = { 513, 1024, 777 };
+    int si = 0;
+    while (off < sizeof(fw)) {
+        uint32_t chunk = steps[si % 3];
+        if (off + chunk > sizeof(fw)) chunk = (uint32_t)sizeof(fw) - off;
+        assert(zen_ota_write(fw + off, chunk) == 0);
+        off += chunk;
+        si++;
+    }
+    assert(zen_ota_finish(exp_hex) == 0);
+
+    uint32_t staged_sz = 0;
+    uint8_t staged_sha[32];
+    assert(zen_ota_verify_staged(&staged_sz, staged_sha));
+    assert(staged_sz == sizeof(fw));
+    assert(memcmp(staged_sha, expected_sha, 32) == 0);
+
+    // 5. Flip 1 bit in Slot B NOR flash -> verify & apply MUST refuse!
+    g_mock_flash[5000] ^= 0x04;
+    assert(!zen_ota_verify_staged(&staged_sz, staged_sha));
+    assert(zen_ota_apply() == -1);
+    g_mock_flash[5000] ^= 0x04; // Restore bit
+
+    // 6. Atomic commit Slot B -> Slot A
+    g_mock_ota_committed_size = 0;
+    memset(g_mock_slot_a, 0, sizeof(g_mock_slot_a));
+    assert(zen_ota_apply() == 0);
+    assert(g_mock_ota_committed_size == sizeof(fw));
+    assert(memcmp(g_mock_slot_a, fw, sizeof(fw)) == 0);
+
+    printf("          ZenOTA streaming Slot B, SHA-256 & atomic commit verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -2506,9 +2591,10 @@ int main(void) {
     test_zen_ble_central_and_gatt_client();
     test_zen_kv_and_zen_fs();
     test_zen_ble_smp_crypto_pairing_and_bonding();
+    test_zen_ota_streaming_verify_and_commit();
 
     printf("====================================================\n");
-    printf("  ALL 29 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 30 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }

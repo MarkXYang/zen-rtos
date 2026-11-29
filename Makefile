@@ -7,7 +7,7 @@ CLANG         ?= clang
 LLVM_OBJCOPY  ?= llvm-objcopy
 
 CC_HOST       ?= gcc
-CFLAGS_HOST   ?= -Wall -Wextra -O2 -Ikernel/include -Ibsp/esp32c6 -Inet/include -Ible/include -Istorage/include -DRTOS_HOST_TEST \
+CFLAGS_HOST   ?= -Wall -Wextra -O2 -Ikernel/include -Ibsp/esp32c6 -Inet/include -Ible/include -Istorage/include -Iota/include -DRTOS_HOST_TEST \
                  -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
                  -DZC_FUNC= -DZC_GLOBAL=
 
@@ -48,7 +48,7 @@ CFLAGS_ESP32C6_WIFI ?= --target=riscv32-unknown-elf -march=rv32imac_zicsr_zifenc
                        -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
                        -Wno-parentheses-equality \
                        -DRTOS_ARCH_RISCV -DZC_FUNC= -DZC_GLOBAL= \
-                       -Ikernel/include -Ibsp/esp32c6 -Inet/include -Ible/include -Istorage/include -I$(ESP32C6_WIFI_DIR)/include -Iarch/riscv/rv32 \
+                       -Ikernel/include -Ibsp/esp32c6 -Inet/include -Ible/include -Istorage/include -Iota/include -I$(ESP32C6_WIFI_DIR)/include -Iarch/riscv/rv32 \
                        -fdata-sections -ffunction-sections
 
 LDFLAGS_ESP32C6_WIFI ?= --target=riscv32-unknown-elf -march=rv32imac_zicsr_zifencei -mabi=ilp32 \
@@ -106,7 +106,7 @@ test: $(BUILD_DIR)/test_scheduler
 	@echo "--- Executing ZenRTOS Host Test Suite ---"
 	@./$(BUILD_DIR)/test_scheduler
 
-$(BUILD_DIR)/test_scheduler: tests/host/test_scheduler.c kernel/rtos.c $(BUILD_DIR)/esp32c6_wpa2_crypto_zc.c $(BUILD_DIR)/zen_net_zc.c $(BUILD_DIR)/net_utils_zc.c $(BUILD_DIR)/zen_tcp_zc.c $(BUILD_DIR)/zen_net6_zc.c $(BUILD_DIR)/zen_mqtt_zc.c $(BUILD_DIR)/zen_ws_zc.c $(BUILD_DIR)/zen_mdns_zc.c $(BUILD_DIR)/zen_httpd_zc.c $(BUILD_DIR)/zen_tls_crypto_zc.c $(BUILD_DIR)/zen_tls_zc.c $(BUILD_DIR)/zen_ble_zc.c $(BUILD_DIR)/zen_ble_gatt_zc.c $(BUILD_DIR)/zen_ble_smp_zc.c $(BUILD_DIR)/zen_kv_zc.c $(BUILD_DIR)/zen_fs_zc.c
+$(BUILD_DIR)/test_scheduler: tests/host/test_scheduler.c kernel/rtos.c $(BUILD_DIR)/esp32c6_wpa2_crypto_zc.c $(BUILD_DIR)/zen_net_zc.c $(BUILD_DIR)/net_utils_zc.c $(BUILD_DIR)/zen_tcp_zc.c $(BUILD_DIR)/zen_net6_zc.c $(BUILD_DIR)/zen_mqtt_zc.c $(BUILD_DIR)/zen_ws_zc.c $(BUILD_DIR)/zen_mdns_zc.c $(BUILD_DIR)/zen_httpd_zc.c $(BUILD_DIR)/zen_tls_crypto_zc.c $(BUILD_DIR)/zen_tls_zc.c $(BUILD_DIR)/zen_ble_zc.c $(BUILD_DIR)/zen_ble_gatt_zc.c $(BUILD_DIR)/zen_ble_smp_zc.c $(BUILD_DIR)/zen_kv_zc.c $(BUILD_DIR)/zen_fs_zc.c $(BUILD_DIR)/zen_ota_zc.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC_HOST) $(CFLAGS_HOST) $^ -o $@
 
@@ -224,6 +224,11 @@ $(BUILD_DIR)/zen_fs_zc.c: storage/zen_fs.zc
 	@echo "--- Transpiling Zen-C Micro Flash Filesystem (storage/zen_fs.zc) to C ---"
 	$(ZC) transpile --freestanding storage/zen_fs.zc -Ikernel/include -o $(BUILD_DIR)/zen_fs_zc.c
 
+$(BUILD_DIR)/zen_ota_zc.c: ota/zen_ota.zc
+	@mkdir -p $(BUILD_DIR)
+	@echo "--- Transpiling Zen-C Streaming OTA Engine (ota/zen_ota.zc) to C ---"
+	$(ZC) transpile --freestanding ota/zen_ota.zc -Ikernel/include -o $(BUILD_DIR)/zen_ota_zc.c
+
 $(BUILD_DIR)/rt1021_zc.c: bsp/rt1021/rt1021.zc kernel/include/rtos.h
 	@mkdir -p $(BUILD_DIR)
 	@echo "--- Transpiling Zen-C NXP RT1021 BSP (bsp/rt1021/rt1021.zc) to C ---"
@@ -300,6 +305,7 @@ $(BUILD_DIR)/zen_rtos_esp32c6_wifi.elf: kernel/rtos.c \
                                         $(BUILD_DIR)/zen_ble_smp_zc.c \
                                         $(BUILD_DIR)/zen_kv_zc.c \
                                         $(BUILD_DIR)/zen_fs_zc.c \
+                                        $(BUILD_DIR)/zen_ota_zc.c \
                                         app/main_zc.c
 	@if [ ! -f "$(ESP32C6_WIFI_DIR)/lib/libnet80211.a" ] || [ ! -f "$(ESP32C6_WIFI_DIR)/include/phy_init_data.c" ]; then \
 		./scripts/fetch_esp32c6_wifi_blobs.sh; \

@@ -1,0 +1,387 @@
+// ZenOTA (Phase 12): Zero-Brick Streaming OTA Engine in Pure Zen-C
+// Streams firmware over HTTP/1.1 or TLS 1.3 HTTPS into Staging Slot B (0x180000),
+// verifies ESP32-C6 Direct-Boot magic + FIPS 180-4 SHA-256, persists metadata in
+// ZenKV NVS, and commits atomically via .iram1 bsp_ota_commit_and_reboot().
+
+extern fn bsp_flash_erase_sector(addr: u32) -> i32;
+extern fn bsp_flash_write(addr: u32, src: u8*, len: u32) -> i32;
+extern fn bsp_flash_read(addr: u32, dst: u8*, len: u32) -> i32;
+extern fn bsp_ota_commit_and_reboot(image_size: u32) -> i32;
+extern fn bsp_uart_puts(s: char*);
+
+extern fn zen_kv_set(key: char*, val: u8*, len: u16) -> i32;
+extern fn zen_kv_get(key: char*, out: u8*, cap: u16) -> i32;
+extern fn zen_kv_del(key: char*) -> i32;
+
+extern fn zen_sha256_init(ctx: void*);
+extern fn zen_sha256_update(ctx: void*, data: u8*, len: usize);
+extern fn zen_sha256_final(ctx: void*, out: u8*);
+
+extern fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
+extern fn zen_tcp_connect(dst_ip: u32, dst_port: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_send(slot: i32, data: u8*, len: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_close(slot: i32);
+
+extern fn zen_tls_connect(host: char*, port: u16, timeout_ms: u32) -> i32;
+extern fn zen_tls_send(data: u8*, len: u16, timeout_ms: u32) -> i32;
+extern fn zen_tls_recv(buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_tls_close();
+
+// Unique OTA_ prefix constants
+def OTA_SLOT_B_ADDR: u32       = 0x180000;
+def OTA_MAX_SIZE: u32          = 0x180000; // 1.5 MB
+def OTA_MIN_SIZE: u32          = 64;
+def OTA_SECTOR_SZ: u32         = 4096;
+def OTA_DIRECT_MAGIC: u32      = 0xAEDB041D;
+
+struct OtaSha256Ctx {
+    state: u32[8];
+    bitlen: u64;
+    buf_len: u32;
+    buf: u8[64];
+}
+
+// 100% Static OTA State (zero heap)
+let g_ota_active: bool         = false;
+let g_ota_written: u32         = 0;
+let g_ota_flushed_off: u32     = 0;
+let g_ota_buf_len: u32         = 0;
+let g_ota_sec_buf: u8[4096];
+let g_ota_sha_ctx: OtaSha256Ctx;
+let g_ota_last_sha: u8[32];
+let g_ota_last_size: u32       = 0;
+let g_ota_net_buf: u8[1024];
+
+fn ota_rd32(p: u8*) -> u32 {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+fn ota_wr32(p: u8*, v: u32) {
+    p[0] = (u8)(v & (u32)0xFF);
+    p[1] = (u8)((v >> 8) & (u32)0xFF);
+    p[2] = (u8)((v >> 16) & (u32)0xFF);
+    p[3] = (u8)((v >> 24) & (u32)0xFF);
+}
+
+fn ota_hex_nib(c: char) -> i32 {
+    if c >= '0' && c <= '9' { return (i32)(c - '0'); }
+    if c >= 'a' && c <= 'f' { return (i32)(c - 'a') + 10; }
+    if c >= 'A' && c <= 'F' { return (i32)(c - 'A') + 10; }
+    return -1;
+}
+
+fn ota_parse_sha256_hex(hex_str: char*, out32: u8*) -> bool {
+    if hex_str == (char*)0 { return false; }
+    let i: usize = 0;
+    while i < 32 {
+        let hi: i32 = ota_hex_nib(hex_str[i * 2]);
+        let lo: i32 = ota_hex_nib(hex_str[i * 2 + 1]);
+        if hi < 0 || lo < 0 { return false; }
+        out32[i] = (u8)((hi << 4) | lo);
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ota_flush_sector() -> i32 {
+    if g_ota_buf_len == 0 { return 0; }
+    // Verify ESP32-C6 Direct-Boot header magic on sector 0 before writing to flash
+    if g_ota_flushed_off == 0 {
+        if g_ota_buf_len < 8 ||
+           ota_rd32(&g_ota_sec_buf[0]) != OTA_DIRECT_MAGIC ||
+           ota_rd32(&g_ota_sec_buf[4]) != OTA_DIRECT_MAGIC {
+            return -10; // Invalid Direct-Boot header magic
+        }
+    }
+    let i: u32 = g_ota_buf_len;
+    while i < OTA_SECTOR_SZ {
+        g_ota_sec_buf[i] = (u8)0xFF;
+        i = i + 1;
+    }
+    let dest: u32 = OTA_SLOT_B_ADDR + g_ota_flushed_off;
+    let rc: i32 = bsp_flash_erase_sector(dest);
+    if rc != 0 { return rc; }
+    rc = bsp_flash_write(dest, &g_ota_sec_buf[0], OTA_SECTOR_SZ);
+    if rc != 0 { return rc; }
+    g_ota_flushed_off = g_ota_flushed_off + OTA_SECTOR_SZ;
+    g_ota_buf_len = 0;
+    return 0;
+}
+
+// ===========================================================================
+// Public ZenOTA Staging, Verification & Commit API
+// ===========================================================================
+@used
+fn zen_ota_begin() -> i32 {
+    g_ota_active      = true;
+    g_ota_written     = 0;
+    g_ota_flushed_off = 0;
+    g_ota_buf_len     = 0;
+    g_ota_last_size   = 0;
+    let _d: i32 = zen_kv_del("ota.valid");
+    zen_sha256_init((void*)&g_ota_sha_ctx);
+    return 0;
+}
+
+@used
+fn zen_ota_write(data: u8*, len: u32) -> i32 {
+    if !g_ota_active || data == (u8*)0 { return -1; }
+    if len == 0 { return 0; }
+    if g_ota_written + len > OTA_MAX_SIZE {
+        g_ota_active = false;
+        return -2; // Image exceeds 1.5 MB Slot B limit
+    }
+
+    zen_sha256_update((void*)&g_ota_sha_ctx, data, (usize)len);
+
+    let off: u32 = 0;
+    while off < len {
+        let space: u32 = OTA_SECTOR_SZ - g_ota_buf_len;
+        let take: u32  = len - off;
+        if take > space { take = space; }
+        let k: u32 = 0;
+        while k < take {
+            g_ota_sec_buf[g_ota_buf_len + k] = data[off + k];
+            k = k + 1;
+        }
+        g_ota_buf_len = g_ota_buf_len + take;
+        off = off + take;
+        if g_ota_buf_len == OTA_SECTOR_SZ {
+            let rc: i32 = ota_flush_sector();
+            if rc != 0 {
+                g_ota_active = false;
+                return rc;
+            }
+        }
+    }
+    g_ota_written = g_ota_written + len;
+    return 0;
+}
+
+@used
+fn zen_ota_finish(expected_sha256_hex: char*) -> i32 {
+    if !g_ota_active { return -1; }
+    g_ota_active = false;
+    if g_ota_written < OTA_MIN_SIZE {
+        return -3; // Image too small
+    }
+    if g_ota_buf_len > 0 {
+        let rc: i32 = ota_flush_sector();
+        if rc != 0 { return rc; }
+    }
+
+    zen_sha256_final((void*)&g_ota_sha_ctx, &g_ota_last_sha[0]);
+    g_ota_last_size = g_ota_written;
+
+    if expected_sha256_hex != (char*)0 && expected_sha256_hex[0] != '\0' {
+        let exp: u8[32];
+        if !ota_parse_sha256_hex(expected_sha256_hex, &exp[0]) {
+            return -11; // Invalid hex string
+        }
+        let i: usize = 0;
+        while i < 32 {
+            if g_ota_last_sha[i] != exp[i] {
+                return -12; // SHA-256 mismatch!
+            }
+            i = i + 1;
+        }
+    }
+
+    // Persist verified metadata to ZenKV NVS
+    let sz_b: u8[4];
+    ota_wr32(&sz_b[0], g_ota_last_size);
+    let ok_flag: u8 = 1;
+    let _r1: i32 = zen_kv_set("ota.size", &sz_b[0], (u16)4);
+    let _r2: i32 = zen_kv_set("ota.sha256", &g_ota_last_sha[0], (u16)32);
+    let _r3: i32 = zen_kv_set("ota.valid", &ok_flag, (u16)1);
+    return 0;
+}
+
+@used
+fn zen_ota_verify_staged(out_size: u32*, out_sha256: u8*) -> bool {
+    let valid_b: u8 = 0;
+    if zen_kv_get("ota.valid", &valid_b, (u16)1) != 1 || valid_b != (u8)1 {
+        return false;
+    }
+    let sz_b: u8[4];
+    if zen_kv_get("ota.size", &sz_b[0], (u16)4) != 4 {
+        return false;
+    }
+    let sz: u32 = ota_rd32(&sz_b[0]);
+    if sz < OTA_MIN_SIZE || sz > OTA_MAX_SIZE {
+        return false;
+    }
+    let stored_sha: u8[32];
+    if zen_kv_get("ota.sha256", &stored_sha[0], (u16)32) != 32 {
+        return false;
+    }
+
+    // Re-read entire Slot B image from NOR flash & verify magic + SHA-256
+    let ctx: OtaSha256Ctx;
+    zen_sha256_init((void*)&ctx);
+    let off: u32 = 0;
+    while off < sz {
+        let step: u32 = sz - off;
+        if step > OTA_SECTOR_SZ { step = OTA_SECTOR_SZ; }
+        if bsp_flash_read(OTA_SLOT_B_ADDR + off, &g_ota_sec_buf[0], step) != 0 {
+            return false;
+        }
+        if off == 0 {
+            if ota_rd32(&g_ota_sec_buf[0]) != OTA_DIRECT_MAGIC ||
+               ota_rd32(&g_ota_sec_buf[4]) != OTA_DIRECT_MAGIC {
+                return false;
+            }
+        }
+        zen_sha256_update((void*)&ctx, &g_ota_sec_buf[0], (usize)step);
+        off = off + step;
+    }
+    let calc_sha: u8[32];
+    zen_sha256_final((void*)&ctx, &calc_sha[0]);
+    let i: usize = 0;
+    while i < 32 {
+        if calc_sha[i] != stored_sha[i] {
+            return false;
+        }
+        if out_sha256 != (u8*)0 { out_sha256[i] = calc_sha[i]; }
+        i = i + 1;
+    }
+    if out_size != (u32*)0 { *out_size = sz; }
+    return true;
+}
+
+@used
+fn zen_ota_apply() -> i32 {
+    let sz: u32 = 0;
+    let sha: u8[32];
+    if !zen_ota_verify_staged(&sz, &sha[0]) {
+        return -1; // Refuse to commit unverified or corrupted Slot B!
+    }
+    let _d: i32 = zen_kv_del("ota.valid");
+    return bsp_ota_commit_and_reboot(sz);
+}
+
+// Streaming HTTP/1.1 or TLS 1.3 HTTPS OTA Downloader
+fn ota_append_str(dst: char*, pos: usize*, cap: usize, s: char*) {
+    let i: usize = 0;
+    while s[i] != '\0' && (*pos + 1) < cap {
+        dst[*pos] = s[i];
+        *pos = (*pos) + 1;
+        i = i + 1;
+    }
+    dst[*pos] = '\0';
+}
+
+@used
+fn zen_ota_fetch(use_tls: bool, host: char*, port: u16,
+                 path: char*, expected_sha256_hex: char*,
+                 timeout_ms: u32) -> i32 {
+    if host == (char*)0 || path == (char*)0 { return -1; }
+
+    let sock: i32 = -1;
+    if use_tls {
+        let trc: i32 = zen_tls_connect(host, port, timeout_ms);
+        if trc != 0 { return -20 + trc; }
+    } else {
+        let ip: u32 = 0;
+        if !zen_dns_resolve(host, &ip, timeout_ms) { return -21; }
+        sock = zen_tcp_connect(ip, port, timeout_ms);
+        if sock < 0 { return -22; }
+    }
+
+    // Build HTTP/1.1 GET request
+    let req: char[256];
+    let rpos: usize = 0;
+    ota_append_str(&req[0], &rpos, 256, "GET ");
+    ota_append_str(&req[0], &rpos, 256, path);
+    ota_append_str(&req[0], &rpos, 256, " HTTP/1.1\r\nHost: ");
+    ota_append_str(&req[0], &rpos, 256, host);
+    ota_append_str(&req[0], &rpos, 256, "\r\nConnection: close\r\n\r\n");
+
+    let s_rc: i32 = 0;
+    if use_tls {
+        s_rc = zen_tls_send((u8*)&req[0], (u16)rpos, timeout_ms);
+    } else {
+        s_rc = zen_tcp_send(sock, (u8*)&req[0], (u16)rpos, timeout_ms);
+    }
+    if s_rc < 0 {
+        if use_tls { zen_tls_close(); } else { zen_tcp_close(sock); }
+        return -23;
+    }
+
+    let _b: i32 = zen_ota_begin();
+    let hdr_done: bool = false;
+    let hdr_match: u32 = 0;
+    let status_checked: bool = false;
+    let status_ok: bool = false;
+    let next_dot: u32 = 65536;
+
+    while true {
+        let n: i32 = 0;
+        if use_tls {
+            n = zen_tls_recv(&g_ota_net_buf[0], (u16)1024, timeout_ms);
+        } else {
+            n = zen_tcp_recv(sock, &g_ota_net_buf[0], (u16)1024, timeout_ms);
+        }
+        if n <= 0 { break; }
+
+        let body_off: i32 = 0;
+        if !hdr_done {
+            if !status_checked && n >= 12 {
+                status_checked = true;
+                // Check "HTTP/1.x 200"
+                if g_ota_net_buf[9] == (u8)'2' && g_ota_net_buf[10] == (u8)'0' && g_ota_net_buf[11] == (u8)'0' {
+                    status_ok = true;
+                }
+            }
+            let i: i32 = 0;
+            while i < n {
+                let c: u8 = g_ota_net_buf[i];
+                if (hdr_match == 0 && c == (u8)13) ||
+                   (hdr_match == 1 && c == (u8)10) ||
+                   (hdr_match == 2 && c == (u8)13) ||
+                   (hdr_match == 3 && c == (u8)10) {
+                    hdr_match = hdr_match + 1;
+                    if hdr_match == 4 {
+                        hdr_done = true;
+                        body_off = i + 1;
+                        break;
+                    }
+                } else {
+                    if c == (u8)13 { hdr_match = 1; } else { hdr_match = 0; }
+                }
+                i = i + 1;
+            }
+            if !hdr_done { continue; }
+            if !status_ok {
+                if use_tls { zen_tls_close(); } else { zen_tcp_close(sock); }
+                return -24; // Non-200 HTTP status
+            }
+        }
+
+        if body_off < n {
+            let wrc: i32 = zen_ota_write(&g_ota_net_buf[body_off], (u32)(n - body_off));
+            if wrc != 0 {
+                if use_tls { zen_tls_close(); } else { zen_tcp_close(sock); }
+                return wrc;
+            }
+            if g_ota_written >= next_dot {
+                bsp_uart_puts(".");
+                next_dot = next_dot + 65536;
+            }
+        }
+    }
+
+    if use_tls { zen_tls_close(); } else { zen_tcp_close(sock); }
+    return zen_ota_finish(expected_sha256_hex);
+}
+
+@used
+fn zen_ota_get_last_sha256(out_sha256: u8*) {
+    if out_sha256 == (u8*)0 { return; }
+    let i: usize = 0;
+    while i < 32 { out_sha256[i] = g_ota_last_sha[i]; i = i + 1; }
+}
+
+@used
+fn zen_ota_get_last_size() -> u32 { return g_ota_last_size; }
