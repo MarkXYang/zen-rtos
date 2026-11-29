@@ -105,7 +105,7 @@ test: $(BUILD_DIR)/test_scheduler
 	@echo "--- Executing ZenRTOS Host Test Suite ---"
 	@./$(BUILD_DIR)/test_scheduler
 
-$(BUILD_DIR)/test_scheduler: tests/host/test_scheduler.c kernel/rtos.c $(BUILD_DIR)/esp32c6_wpa2_crypto_zc.c $(BUILD_DIR)/zen_net_zc.c $(BUILD_DIR)/net_utils_zc.c $(BUILD_DIR)/zen_tcp_zc.c $(BUILD_DIR)/zen_net6_zc.c $(BUILD_DIR)/zen_mqtt_zc.c $(BUILD_DIR)/zen_ws_zc.c $(BUILD_DIR)/zen_mdns_zc.c $(BUILD_DIR)/zen_httpd_zc.c
+$(BUILD_DIR)/test_scheduler: tests/host/test_scheduler.c kernel/rtos.c $(BUILD_DIR)/esp32c6_wpa2_crypto_zc.c $(BUILD_DIR)/zen_net_zc.c $(BUILD_DIR)/net_utils_zc.c $(BUILD_DIR)/zen_tcp_zc.c $(BUILD_DIR)/zen_net6_zc.c $(BUILD_DIR)/zen_mqtt_zc.c $(BUILD_DIR)/zen_ws_zc.c $(BUILD_DIR)/zen_mdns_zc.c $(BUILD_DIR)/zen_httpd_zc.c $(BUILD_DIR)/zen_tls_crypto_zc.c $(BUILD_DIR)/zen_tls_zc.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC_HOST) $(CFLAGS_HOST) $^ -o $@
 
@@ -188,6 +188,16 @@ $(BUILD_DIR)/zen_httpd_zc.c: net/zen_httpd.zc kernel/include/rtos.h
 	@echo "--- Transpiling Zen-C Embedded HTTP/WS Server (net/zen_httpd.zc) to C ---"
 	$(ZC) transpile --freestanding net/zen_httpd.zc -Ikernel/include -o $(BUILD_DIR)/zen_httpd_zc.c
 
+$(BUILD_DIR)/zen_tls_crypto_zc.c: net/zen_tls_crypto.zc
+	@mkdir -p $(BUILD_DIR)
+	@echo "--- Transpiling Zen-C TLS 1.3 Crypto Primitives (net/zen_tls_crypto.zc) to C ---"
+	$(ZC) transpile --freestanding net/zen_tls_crypto.zc -Ikernel/include -o $(BUILD_DIR)/zen_tls_crypto_zc.c
+
+$(BUILD_DIR)/zen_tls_zc.c: net/zen_tls.zc kernel/include/rtos.h
+	@mkdir -p $(BUILD_DIR)
+	@echo "--- Transpiling Zen-C RFC 8446 TLS 1.3 Client (net/zen_tls.zc) to C ---"
+	$(ZC) transpile --freestanding net/zen_tls.zc -Ikernel/include -o $(BUILD_DIR)/zen_tls_zc.c
+
 $(BUILD_DIR)/rt1021_zc.c: bsp/rt1021/rt1021.zc kernel/include/rtos.h
 	@mkdir -p $(BUILD_DIR)
 	@echo "--- Transpiling Zen-C NXP RT1021 BSP (bsp/rt1021/rt1021.zc) to C ---"
@@ -255,6 +265,8 @@ $(BUILD_DIR)/zen_rtos_esp32c6_wifi.elf: kernel/rtos.c \
                                         $(BUILD_DIR)/zen_ws_zc.c \
                                         $(BUILD_DIR)/zen_mdns_zc.c \
                                         $(BUILD_DIR)/zen_httpd_zc.c \
+                                        $(BUILD_DIR)/zen_tls_crypto_zc.c \
+                                        $(BUILD_DIR)/zen_tls_zc.c \
                                         app/main_zc.c
 	@if [ ! -f "$(ESP32C6_WIFI_DIR)/lib/libnet80211.a" ] || [ ! -f "$(ESP32C6_WIFI_DIR)/include/phy_init_data.c" ]; then \
 		./scripts/fetch_esp32c6_wifi_blobs.sh; \

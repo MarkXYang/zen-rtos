@@ -1,0 +1,800 @@
+// ZenTLS Crypto: Freestanding TLS 1.3 Cryptographic Primitives in Zen-C
+// Implements FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, RFC 5869/8446 HKDF-SHA256,
+// RFC 7748 X25519 Curve25519 ECDHE, and RFC 8439 ChaCha20-Poly1305 AEAD.
+// Zero external dependencies, zero heap allocation, constant-time curve & MAC ops.
+
+struct ZenSha256Ctx {
+    state: u32[8];
+    bitlen: u64;
+    buf_len: u32;
+    buf: u8[64];
+}
+
+// ===========================================================================
+// 1. SHA-256 (FIPS 180-4)
+// ===========================================================================
+
+fn tc_rotr32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n));
+}
+
+fn tc_rotl32(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 - n));
+}
+
+fn tc_rd_be32(p: u8*) -> u32 {
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+fn tc_wr_be32(p: u8*, v: u32) {
+    p[0] = (u8)(v >> 24);
+    p[1] = (u8)((v >> 16) & 0xFF);
+    p[2] = (u8)((v >> 8) & 0xFF);
+    p[3] = (u8)(v & 0xFF);
+}
+
+fn tc_rd_le32(p: u8*) -> u32 {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+fn tc_wr_le32(p: u8*, v: u32) {
+    p[0] = (u8)(v & 0xFF);
+    p[1] = (u8)((v >> 8) & 0xFF);
+    p[2] = (u8)((v >> 16) & 0xFF);
+    p[3] = (u8)((v >> 24) & 0xFF);
+}
+
+fn tc_sha256_k(_i: u32) -> u32 {
+    let k: u32 = 0;
+    raw {
+        static const uint32_t _sha256_k[64] = {
+            0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+            0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+            0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+            0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+            0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+            0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+            0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+            0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+        };
+        k = _sha256_k[_i];
+    }
+    return k;
+}
+
+fn tc_sha256_transform(ctx: ZenSha256Ctx*, block: u8*) {
+    let w: u32[64];
+    let i: u32 = 0;
+    while i < 16 {
+        w[i] = tc_rd_be32(&block[i * 4]);
+        i = i + 1;
+    }
+    while i < 64 {
+        let s0: u32 = tc_rotr32(w[i - 15], 7) ^ tc_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1: u32 = tc_rotr32(w[i - 2], 17) ^ tc_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        i = i + 1;
+    }
+
+    let a: u32 = ctx.state[0];
+    let b: u32 = ctx.state[1];
+    let c: u32 = ctx.state[2];
+    let d: u32 = ctx.state[3];
+    let e: u32 = ctx.state[4];
+    let f: u32 = ctx.state[5];
+    let g: u32 = ctx.state[6];
+    let h: u32 = ctx.state[7];
+
+    i = 0;
+    while i < 64 {
+        let S1: u32 = tc_rotr32(e, 6) ^ tc_rotr32(e, 11) ^ tc_rotr32(e, 25);
+        let ch: u32 = (e & f) ^ ((~e) & g);
+        let t1: u32 = h + S1 + ch + tc_sha256_k(i) + w[i];
+        let S0: u32 = tc_rotr32(a, 2) ^ tc_rotr32(a, 13) ^ tc_rotr32(a, 22);
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+        let t2: u32 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+        i = i + 1;
+    }
+
+    ctx.state[0] = ctx.state[0] + a;
+    ctx.state[1] = ctx.state[1] + b;
+    ctx.state[2] = ctx.state[2] + c;
+    ctx.state[3] = ctx.state[3] + d;
+    ctx.state[4] = ctx.state[4] + e;
+    ctx.state[5] = ctx.state[5] + f;
+    ctx.state[6] = ctx.state[6] + g;
+    ctx.state[7] = ctx.state[7] + h;
+}
+
+@used
+fn zen_sha256_init(ctx: ZenSha256Ctx*) {
+    ctx.state[0] = (u32)0x6a09e667;
+    ctx.state[1] = (u32)0xbb67ae85;
+    ctx.state[2] = (u32)0x3c6ef372;
+    ctx.state[3] = (u32)0xa54ff53a;
+    ctx.state[4] = (u32)0x510e527f;
+    ctx.state[5] = (u32)0x9b05688c;
+    ctx.state[6] = (u32)0x1f83d9ab;
+    ctx.state[7] = (u32)0x5be0cd19;
+    ctx.bitlen   = (u64)0;
+    ctx.buf_len  = 0;
+}
+
+@used
+fn zen_sha256_update(ctx: ZenSha256Ctx*, data: u8*, len: usize) {
+    let i: usize = 0;
+    while i < len {
+        ctx.buf[ctx.buf_len] = data[i];
+        ctx.buf_len = ctx.buf_len + 1;
+        if ctx.buf_len == 64 {
+            tc_sha256_transform(ctx, &ctx.buf[0]);
+            ctx.bitlen = ctx.bitlen + (u64)512;
+            ctx.buf_len = 0;
+        }
+        i = i + 1;
+    }
+}
+
+@used
+fn zen_sha256_final(ctx: ZenSha256Ctx*, out: u8*) {
+    let total_bits: u64 = ctx.bitlen + (u64)ctx.buf_len * (u64)8;
+    let i: u32 = ctx.buf_len;
+    ctx.buf[i] = (u8)0x80;
+    i = i + 1;
+
+    if i > 56 {
+        while i < 64 {
+            ctx.buf[i] = (u8)0;
+            i = i + 1;
+        }
+        tc_sha256_transform(ctx, &ctx.buf[0]);
+        i = 0;
+    }
+    while i < 56 {
+        ctx.buf[i] = (u8)0;
+        i = i + 1;
+    }
+    tc_wr_be32(&ctx.buf[56], (u32)(total_bits >> 32));
+    tc_wr_be32(&ctx.buf[60], (u32)(total_bits & (u64)0xFFFFFFFF));
+    tc_sha256_transform(ctx, &ctx.buf[0]);
+
+    let j: u32 = 0;
+    while j < 8 {
+        tc_wr_be32(&out[j * 4], ctx.state[j]);
+        j = j + 1;
+    }
+}
+
+@used
+fn zen_sha256(data: u8*, len: usize, out: u8*) {
+    let ctx: ZenSha256Ctx;
+    zen_sha256_init(&ctx);
+    if len > 0 && data != (u8*)0 {
+        zen_sha256_update(&ctx, data, len);
+    }
+    zen_sha256_final(&ctx, out);
+}
+
+// ===========================================================================
+// 2. HMAC-SHA256 (RFC 2104) & HKDF-SHA256 (RFC 5869 / RFC 8446 §7.1)
+// ===========================================================================
+
+@used
+fn zen_hmac_sha256(key: u8*, key_len: usize, data: u8*, data_len: usize, out: u8*) {
+    let kblk: u8[64];
+    let i: usize = 0;
+    while i < 64 {
+        kblk[i] = (u8)0;
+        i = i + 1;
+    }
+    if key_len > 64 {
+        zen_sha256(key, key_len, &kblk[0]);
+    } else if key_len > 0 && key != (u8*)0 {
+        i = 0;
+        while i < key_len {
+            kblk[i] = key[i];
+            i = i + 1;
+        }
+    }
+
+    let ipad: u8[64];
+    let opad: u8[64];
+    i = 0;
+    while i < 64 {
+        ipad[i] = kblk[i] ^ (u8)0x36;
+        opad[i] = kblk[i] ^ (u8)0x5C;
+        i = i + 1;
+    }
+
+    let inner: u8[32];
+    let ctx: ZenSha256Ctx;
+    zen_sha256_init(&ctx);
+    zen_sha256_update(&ctx, &ipad[0], 64);
+    if data_len > 0 && data != (u8*)0 {
+        zen_sha256_update(&ctx, data, data_len);
+    }
+    zen_sha256_final(&ctx, &inner[0]);
+
+    zen_sha256_init(&ctx);
+    zen_sha256_update(&ctx, &opad[0], 64);
+    zen_sha256_update(&ctx, &inner[0], 32);
+    zen_sha256_final(&ctx, out);
+}
+
+@used
+fn zen_hkdf_extract(salt: u8*, salt_len: usize, ikm: u8*, ikm_len: usize, prk: u8*) {
+    let zeros: u8[32];
+    if salt == (u8*)0 || salt_len == 0 {
+        let i: usize = 0;
+        while i < 32 {
+            zeros[i] = (u8)0;
+            i = i + 1;
+        }
+        zen_hmac_sha256(&zeros[0], 32, ikm, ikm_len, prk);
+    } else {
+        zen_hmac_sha256(salt, salt_len, ikm, ikm_len, prk);
+    }
+}
+
+@used
+fn zen_hkdf_expand(prk: u8*, info: u8*, info_len: usize, okm: u8*, okm_len: usize) {
+    let t_prev: u8[32];
+    let t_len: usize = 0;
+    let out_pos: usize = 0;
+    let ctr: u8 = 1;
+    let msg: u8[192];
+
+    while out_pos < okm_len {
+        let mpos: usize = 0;
+        let i: usize = 0;
+        while i < t_len {
+            msg[mpos] = t_prev[i];
+            mpos = mpos + 1;
+            i = i + 1;
+        }
+        i = 0;
+        while i < info_len && mpos < 190 {
+            msg[mpos] = info[i];
+            mpos = mpos + 1;
+            i = i + 1;
+        }
+        msg[mpos] = ctr;
+        mpos = mpos + 1;
+
+        zen_hmac_sha256(prk, 32, &msg[0], mpos, &t_prev[0]);
+        t_len = 32;
+
+        let take: usize = okm_len - out_pos;
+        if take > 32 {
+            take = 32;
+        }
+        i = 0;
+        while i < take {
+            okm[out_pos + i] = t_prev[i];
+            i = i + 1;
+        }
+        out_pos = out_pos + take;
+        ctr = ctr + (u8)1;
+    }
+}
+
+@used
+fn zen_tls13_hkdf_expand_label(secret: u8*, label: char*,
+                               ctx: u8*, ctx_len: usize,
+                               out: u8*, out_len: usize) {
+    let info: u8[128];
+    let llen: usize = 0;
+    while label[llen] != '\0' {
+        llen = llen + 1;
+    }
+    let full_llen: usize = 6 + llen;
+    let p: usize = 0;
+    info[p] = (u8)((out_len >> 8) & 0xFF); p = p + 1;
+    info[p] = (u8)(out_len & 0xFF);        p = p + 1;
+    info[p] = (u8)full_llen;               p = p + 1;
+    info[p] = (u8)'t'; p = p + 1;
+    info[p] = (u8)'l'; p = p + 1;
+    info[p] = (u8)'s'; p = p + 1;
+    info[p] = (u8)'1'; p = p + 1;
+    info[p] = (u8)'3'; p = p + 1;
+    info[p] = (u8)' '; p = p + 1;
+    let i: usize = 0;
+    while i < llen {
+        info[p] = (u8)label[i];
+        p = p + 1;
+        i = i + 1;
+    }
+    info[p] = (u8)ctx_len;
+    p = p + 1;
+    if ctx_len > 0 && ctx != (u8*)0 {
+        i = 0;
+        while i < ctx_len {
+            info[p] = ctx[i];
+            p = p + 1;
+            i = i + 1;
+        }
+    }
+    zen_hkdf_expand(secret, &info[0], p, out, out_len);
+}
+
+// ===========================================================================
+// 3. X25519 Curve25519 ECDHE (RFC 7748, TweetNaCl 16x16-bit constant-time)
+// ===========================================================================
+
+fn fe_car25519(o: i64*) {
+    let i: u32 = 0;
+    while i < 16 {
+        o[i] = o[i] + ((i64)1 << 16);
+        let c: i64 = o[i] >> 16;
+        if i < 15 {
+            o[i + 1] = o[i + 1] + (c - (i64)1);
+        } else {
+            o[0] = o[0] + (c - (i64)1) * (i64)38;
+        }
+        o[i] = o[i] - (c << 16);
+        i = i + 1;
+    }
+}
+
+fn fe_sel25519(p: i64*, q: i64*, b: i32) {
+    let c: i64 = (i64)0 - (i64)b;
+    let i: u32 = 0;
+    while i < 16 {
+        let t: i64 = c & (p[i] ^ q[i]);
+        p[i] = p[i] ^ t;
+        q[i] = q[i] ^ t;
+        i = i + 1;
+    }
+}
+
+fn fe_unpack25519(o: i64*, n: u8*) {
+    let i: u32 = 0;
+    while i < 16 {
+        o[i] = (i64)n[2 * i] + ((i64)n[2 * i + 1] << 8);
+        i = i + 1;
+    }
+    o[15] = o[15] & (i64)0x7FFF;
+}
+
+fn fe_pack25519(o: u8*, n: i64*) {
+    let t: i64[16];
+    let m: i64[16];
+    let i: u32 = 0;
+    while i < 16 {
+        t[i] = n[i];
+        i = i + 1;
+    }
+    fe_car25519(&t[0]);
+    fe_car25519(&t[0]);
+    fe_car25519(&t[0]);
+
+    let j: u32 = 0;
+    while j < 2 {
+        m[0] = t[0] - (i64)0xFFED;
+        i = 1;
+        while i < 15 {
+            m[i] = t[i] - (i64)0xFFFF - ((m[i - 1] >> 16) & (i64)1);
+            m[i - 1] = m[i - 1] & (i64)0xFFFF;
+            i = i + 1;
+        }
+        m[15] = t[15] - (i64)0x7FFF - ((m[14] >> 16) & (i64)1);
+        let b: i32 = (i32)((m[15] >> 16) & (i64)1);
+        m[14] = m[14] & (i64)0xFFFF;
+        fe_sel25519(&t[0], &m[0], 1 - b);
+        j = j + 1;
+    }
+    i = 0;
+    while i < 16 {
+        o[2 * i]     = (u8)(t[i] & (i64)0xFF);
+        o[2 * i + 1] = (u8)((t[i] >> 8) & (i64)0xFF);
+        i = i + 1;
+    }
+}
+
+fn fe_add(o: i64*, a: i64*, b: i64*) {
+    let i: u32 = 0;
+    while i < 16 {
+        o[i] = a[i] + b[i];
+        i = i + 1;
+    }
+}
+
+fn fe_sub(o: i64*, a: i64*, b: i64*) {
+    let i: u32 = 0;
+    while i < 16 {
+        o[i] = a[i] - b[i];
+        i = i + 1;
+    }
+}
+
+fn fe_mul(o: i64*, a: i64*, b: i64*) {
+    let t: i64[31];
+    let i: u32 = 0;
+    while i < 31 {
+        t[i] = (i64)0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 {
+        let j: u32 = 0;
+        while j < 16 {
+            t[i + j] = t[i + j] + a[i] * b[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 15 {
+        t[i] = t[i] + (i64)38 * t[i + 16];
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 {
+        o[i] = t[i];
+        i = i + 1;
+    }
+    fe_car25519(o);
+    fe_car25519(o);
+}
+
+fn fe_sq(o: i64*, a: i64*) {
+    fe_mul(o, a, a);
+}
+
+fn fe_inv25519(o: i64*, inp: i64*) {
+    let c: i64[16];
+    let i: u32 = 0;
+    while i < 16 {
+        c[i] = inp[i];
+        i = i + 1;
+    }
+    let a: i32 = 253;
+    while a >= 0 {
+        fe_sq(&c[0], &c[0]);
+        if a != 2 && a != 4 {
+            fe_mul(&c[0], &c[0], inp);
+        }
+        a = a - 1;
+    }
+    i = 0;
+    while i < 16 {
+        o[i] = c[i];
+        i = i + 1;
+    }
+}
+
+@used
+fn zen_x25519(out: u8*, scalar: u8*, u_coord: u8*) {
+    let z: u8[32];
+    let i: u32 = 0;
+    while i < 32 {
+        z[i] = scalar[i];
+        i = i + 1;
+    }
+    z[0]  = z[0] & (u8)248;
+    z[31] = (z[31] & (u8)127) | (u8)64;
+
+    let x: i64[16];
+    let a: i64[16];
+    let b: i64[16];
+    let c: i64[16];
+    let d: i64[16];
+    let e: i64[16];
+    let f: i64[16];
+    let a24: i64[16];
+
+    fe_unpack25519(&x[0], u_coord);
+    i = 0;
+    while i < 16 {
+        a[i] = (i64)0; b[i] = x[i]; c[i] = (i64)0; d[i] = (i64)0;
+        a24[i] = (i64)0;
+        i = i + 1;
+    }
+    a[0] = (i64)1;
+    d[0] = (i64)1;
+    a24[0] = (i64)0xDB41;
+    a24[1] = (i64)1;
+
+    let pos: i32 = 254;
+    while pos >= 0 {
+        let r: i32 = (i32)((z[(u32)pos >> 3] >> ((u32)pos & 7)) & (u8)1);
+        fe_sel25519(&a[0], &b[0], r);
+        fe_sel25519(&c[0], &d[0], r);
+        fe_add(&e[0], &a[0], &c[0]);
+        fe_sub(&a[0], &a[0], &c[0]);
+        fe_add(&c[0], &b[0], &d[0]);
+        fe_sub(&b[0], &b[0], &d[0]);
+        fe_sq(&d[0], &e[0]);
+        fe_sq(&f[0], &a[0]);
+        fe_mul(&a[0], &c[0], &a[0]);
+        fe_mul(&c[0], &b[0], &e[0]);
+        fe_add(&e[0], &a[0], &c[0]);
+        fe_sub(&a[0], &a[0], &c[0]);
+        fe_sq(&b[0], &a[0]);
+        fe_sub(&c[0], &d[0], &f[0]);
+        fe_mul(&a[0], &c[0], &a24[0]);
+        fe_add(&a[0], &a[0], &d[0]);
+        fe_mul(&c[0], &c[0], &a[0]);
+        fe_mul(&a[0], &d[0], &f[0]);
+        fe_mul(&d[0], &b[0], &x[0]);
+        fe_sq(&b[0], &e[0]);
+        fe_sel25519(&a[0], &b[0], r);
+        fe_sel25519(&c[0], &d[0], r);
+        pos = pos - 1;
+    }
+
+    fe_inv25519(&c[0], &c[0]);
+    fe_mul(&a[0], &a[0], &c[0]);
+    fe_pack25519(out, &a[0]);
+}
+
+@used
+fn zen_x25519_base(pub_out: u8*, priv_in: u8*) {
+    let base: u8[32];
+    let i: u32 = 0;
+    while i < 32 {
+        base[i] = (u8)0;
+        i = i + 1;
+    }
+    base[0] = (u8)9;
+    zen_x25519(pub_out, priv_in, &base[0]);
+}
+
+// ===========================================================================
+// 4. ChaCha20-Poly1305 AEAD (RFC 8439)
+// ===========================================================================
+
+fn cc_qr(st: u32*, a: u32, b: u32, c: u32, d: u32) {
+    st[a] = st[a] + st[b]; st[d] = tc_rotl32(st[d] ^ st[a], 16);
+    st[c] = st[c] + st[d]; st[b] = tc_rotl32(st[b] ^ st[c], 12);
+    st[a] = st[a] + st[b]; st[d] = tc_rotl32(st[d] ^ st[a], 8);
+    st[c] = st[c] + st[d]; st[b] = tc_rotl32(st[b] ^ st[c], 7);
+}
+
+fn cc_block(key: u8*, counter: u32, nonce: u8*, out: u8*) {
+    let init: u32[16];
+    let work: u32[16];
+    init[0]  = 0x61707865;
+    init[1]  = 0x3320646e;
+    init[2]  = 0x79622d32;
+    init[3]  = 0x6b206574;
+    let i: u32 = 0;
+    while i < 8 {
+        init[4 + i] = tc_rd_le32(&key[i * 4]);
+        i = i + 1;
+    }
+    init[12] = counter;
+    init[13] = tc_rd_le32(&nonce[0]);
+    init[14] = tc_rd_le32(&nonce[4]);
+    init[15] = tc_rd_le32(&nonce[8]);
+
+    i = 0;
+    while i < 16 {
+        work[i] = init[i];
+        i = i + 1;
+    }
+    i = 0;
+    while i < 10 {
+        cc_qr(&work[0], 0, 4, 8, 12);
+        cc_qr(&work[0], 1, 5, 9, 13);
+        cc_qr(&work[0], 2, 6, 10, 14);
+        cc_qr(&work[0], 3, 7, 11, 15);
+        cc_qr(&work[0], 0, 5, 10, 15);
+        cc_qr(&work[0], 1, 6, 11, 12);
+        cc_qr(&work[0], 2, 7, 8, 13);
+        cc_qr(&work[0], 3, 4, 9, 14);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 {
+        tc_wr_le32(&out[i * 4], work[i] + init[i]);
+        i = i + 1;
+    }
+}
+
+fn cc_xor(key: u8*, counter: u32, nonce: u8*, inp: u8*, out: u8*, len: usize) {
+    let ks: u8[64];
+    let pos: usize = 0;
+    let ctr: u32 = counter;
+    while pos < len {
+        cc_block(key, ctr, nonce, &ks[0]);
+        ctr = ctr + 1;
+        let chunk: usize = len - pos;
+        if chunk > 64 {
+            chunk = 64;
+        }
+        let i: usize = 0;
+        while i < chunk {
+            out[pos + i] = inp[pos + i] ^ ks[i];
+            i = i + 1;
+        }
+        pos = pos + chunk;
+    }
+}
+
+struct Poly1305Ctx {
+    r: u32[5];
+    h: u32[5];
+    pad: u32[4];
+    buf: u8[16];
+    leftover: usize;
+}
+
+fn poly1305_init(st: Poly1305Ctx*, key32: u8*) {
+    st.r[0] = (tc_rd_le32(&key32[0])) & 0x03FFFFFF;
+    st.r[1] = (tc_rd_le32(&key32[3]) >> 2) & 0x03FFFF03;
+    st.r[2] = (tc_rd_le32(&key32[6]) >> 4) & 0x03FFC0FF;
+    st.r[3] = (tc_rd_le32(&key32[9]) >> 6) & 0x03F03FFF;
+    st.r[4] = (tc_rd_le32(&key32[12]) >> 8) & 0x000FFFFF;
+    st.h[0] = 0; st.h[1] = 0; st.h[2] = 0; st.h[3] = 0; st.h[4] = 0;
+    st.pad[0] = tc_rd_le32(&key32[16]);
+    st.pad[1] = tc_rd_le32(&key32[20]);
+    st.pad[2] = tc_rd_le32(&key32[24]);
+    st.pad[3] = tc_rd_le32(&key32[28]);
+    st.leftover = 0;
+}
+
+fn poly1305_block(st: Poly1305Ctx*, blk: u8*, is_final: bool) {
+    let hibit: u32 = 0x01000000;
+    if is_final {
+        hibit = 0;
+    }
+    let h0: u32 = st.h[0] + (tc_rd_le32(&blk[0]) & 0x03FFFFFF);
+    let h1: u32 = st.h[1] + ((tc_rd_le32(&blk[3]) >> 2) & 0x03FFFFFF);
+    let h2: u32 = st.h[2] + ((tc_rd_le32(&blk[6]) >> 4) & 0x03FFFFFF);
+    let h3: u32 = st.h[3] + ((tc_rd_le32(&blk[9]) >> 6) & 0x03FFFFFF);
+    let h4: u32 = st.h[4] + ((tc_rd_le32(&blk[12]) >> 8) | hibit);
+
+    let r0: u32 = st.r[0]; let r1: u32 = st.r[1]; let r2: u32 = st.r[2]; let r3: u32 = st.r[3]; let r4: u32 = st.r[4];
+    let s1: u32 = r1 * 5; let s2: u32 = r2 * 5; let s3: u32 = r3 * 5; let s4: u32 = r4 * 5;
+
+    let d0: u64 = (u64)h0 * (u64)r0 + (u64)h1 * (u64)s4 + (u64)h2 * (u64)s3 + (u64)h3 * (u64)s2 + (u64)h4 * (u64)s1;
+    let d1: u64 = (u64)h0 * (u64)r1 + (u64)h1 * (u64)r0 + (u64)h2 * (u64)s4 + (u64)h3 * (u64)s3 + (u64)h4 * (u64)s2;
+    let d2: u64 = (u64)h0 * (u64)r2 + (u64)h1 * (u64)r1 + (u64)h2 * (u64)r0 + (u64)h3 * (u64)s4 + (u64)h4 * (u64)s3;
+    let d3: u64 = (u64)h0 * (u64)r3 + (u64)h1 * (u64)r2 + (u64)h2 * (u64)r1 + (u64)h3 * (u64)r0 + (u64)h4 * (u64)s4;
+    let d4: u64 = (u64)h0 * (u64)r4 + (u64)h1 * (u64)r3 + (u64)h2 * (u64)r2 + (u64)h3 * (u64)r1 + (u64)h4 * (u64)r0;
+
+    let c: u32 = (u32)(d0 >> 26); h0 = (u32)d0 & 0x03FFFFFF;
+    d1 = d1 + (u64)c; c = (u32)(d1 >> 26); h1 = (u32)d1 & 0x03FFFFFF;
+    d2 = d2 + (u64)c; c = (u32)(d2 >> 26); h2 = (u32)d2 & 0x03FFFFFF;
+    d3 = d3 + (u64)c; c = (u32)(d3 >> 26); h3 = (u32)d3 & 0x03FFFFFF;
+    d4 = d4 + (u64)c; c = (u32)(d4 >> 26); h4 = (u32)d4 & 0x03FFFFFF;
+    h0 = h0 + c * 5; c = h0 >> 26; h0 = h0 & 0x03FFFFFF;
+    h1 = h1 + c;
+
+    st.h[0] = h0; st.h[1] = h1; st.h[2] = h2; st.h[3] = h3; st.h[4] = h4;
+}
+
+fn poly1305_update(st: Poly1305Ctx*, data: u8*, len: usize) {
+    let i: usize = 0;
+    while i < len {
+        st.buf[st.leftover] = data[i];
+        st.leftover = st.leftover + 1;
+        if st.leftover == 16 {
+            poly1305_block(st, &st.buf[0], false);
+            st.leftover = 0;
+        }
+        i = i + 1;
+    }
+}
+
+fn poly1305_pad16(st: Poly1305Ctx*) {
+    let z: u8 = 0;
+    while st.leftover != 0 {
+        poly1305_update(st, &z, 1);
+    }
+}
+
+fn poly1305_finish(st: Poly1305Ctx*, mac: u8*) {
+    if st.leftover > 0 {
+        let i: usize = st.leftover;
+        st.buf[i] = (u8)1;
+        i = i + 1;
+        while i < 16 {
+            st.buf[i] = (u8)0;
+            i = i + 1;
+        }
+        poly1305_block(st, &st.buf[0], true);
+    }
+
+    let h0: u32 = st.h[0]; let h1: u32 = st.h[1]; let h2: u32 = st.h[2]; let h3: u32 = st.h[3]; let h4: u32 = st.h[4];
+    let c: u32 = h1 >> 26; h1 = h1 & 0x03FFFFFF;
+    h2 = h2 + c; c = h2 >> 26; h2 = h2 & 0x03FFFFFF;
+    h3 = h3 + c; c = h3 >> 26; h3 = h3 & 0x03FFFFFF;
+    h4 = h4 + c; c = h4 >> 26; h4 = h4 & 0x03FFFFFF;
+    h0 = h0 + c * 5; c = h0 >> 26; h0 = h0 & 0x03FFFFFF;
+    h1 = h1 + c;
+
+    // Compute h + 5 - 2^130
+    let g0: u32 = h0 + 5; c = g0 >> 26; g0 = g0 & 0x03FFFFFF;
+    let g1: u32 = h1 + c; c = g1 >> 26; g1 = g1 & 0x03FFFFFF;
+    let g2: u32 = h2 + c; c = g2 >> 26; g2 = g2 & 0x03FFFFFF;
+    let g3: u32 = h3 + c; c = g3 >> 26; g3 = g3 & 0x03FFFFFF;
+    let g4: u32 = h4 + c - (1 << 26);
+
+    let mask: u32 = (g4 >> 31) - 1;
+    g0 = g0 & mask; g1 = g1 & mask; g2 = g2 & mask; g3 = g3 & mask; g4 = g4 & mask;
+    mask = ~mask;
+    h0 = (h0 & mask) | g0; h1 = (h1 & mask) | g1; h2 = (h2 & mask) | g2; h3 = (h3 & mask) | g3; h4 = (h4 & mask) | g4;
+
+    // Pack 130-bit limbs into 4x32-bit words and add pad
+    let w0: u32 = h0 | (h1 << 26);
+    let w1: u32 = (h1 >> 6) | (h2 << 20);
+    let w2: u32 = (h2 >> 12) | (h3 << 14);
+    let w3: u32 = (h3 >> 18) | (h4 << 8);
+
+    let f: u64 = (u64)w0 + (u64)st.pad[0]; w0 = (u32)f;
+    f = (u64)w1 + (u64)st.pad[1] + (f >> 32); w1 = (u32)f;
+    f = (u64)w2 + (u64)st.pad[2] + (f >> 32); w2 = (u32)f;
+    f = (u64)w3 + (u64)st.pad[3] + (f >> 32); w3 = (u32)f;
+
+    tc_wr_le32(&mac[0], w0);
+    tc_wr_le32(&mac[4], w1);
+    tc_wr_le32(&mac[8], w2);
+    tc_wr_le32(&mac[12], w3);
+}
+
+fn cc_poly_tag(key: u8*, nonce: u8*, aad: u8*, aad_len: usize, ct: u8*, ct_len: usize, tag: u8*) {
+    let otk: u8[64];
+    cc_block(key, 0, nonce, &otk[0]);
+
+    let st: Poly1305Ctx;
+    poly1305_init(&st, &otk[0]);
+    if aad_len > 0 && aad != (u8*)0 {
+        poly1305_update(&st, aad, aad_len);
+        poly1305_pad16(&st);
+    }
+    if ct_len > 0 && ct != (u8*)0 {
+        poly1305_update(&st, ct, ct_len);
+        poly1305_pad16(&st);
+    }
+    let lens: u8[16];
+    tc_wr_le32(&lens[0], (u32)aad_len);
+    tc_wr_le32(&lens[4], 0);
+    tc_wr_le32(&lens[8], (u32)ct_len);
+    tc_wr_le32(&lens[12], 0);
+    poly1305_update(&st, &lens[0], 16);
+    poly1305_finish(&st, tag);
+}
+
+@used
+fn zen_chacha20_poly1305_seal(key: u8*, nonce: u8*,
+                              aad: u8*, aad_len: usize,
+                              pt: u8*, pt_len: usize,
+                              ct: u8*, tag: u8*) {
+    if pt_len > 0 {
+        cc_xor(key, 1, nonce, pt, ct, pt_len);
+    }
+    cc_poly_tag(key, nonce, aad, aad_len, ct, pt_len, tag);
+}
+
+@used
+fn zen_chacha20_poly1305_open(key: u8*, nonce: u8*,
+                              aad: u8*, aad_len: usize,
+                              ct: u8*, ct_len: usize,
+                              tag: u8*, pt: u8*) -> bool {
+    let calc: u8[16];
+    cc_poly_tag(key, nonce, aad, aad_len, ct, ct_len, &calc[0]);
+    let diff: u8 = 0;
+    let i: u32 = 0;
+    while i < 16 {
+        diff = diff | (calc[i] ^ tag[i]);
+        i = i + 1;
+    }
+    if diff != 0 {
+        return false;
+    }
+    if ct_len > 0 {
+        cc_xor(key, 1, nonce, ct, pt, ct_len);
+    }
+    return true;
+}

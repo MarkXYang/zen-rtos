@@ -46,6 +46,9 @@ void        zen_mqtt_set_callback(void *cb);
 int32_t     zen_mqtt_connect(const char *host, uint16_t port,
                              const char *client_id, const char *user, const char *pass,
                              uint16_t keepalive_sec, uint32_t timeout_ms);
+int32_t     zen_mqtt_connect_tls(const char *host, uint16_t port,
+                                 const char *client_id, const char *user, const char *pass,
+                                 uint16_t keepalive_sec, uint32_t timeout_ms);
 int32_t     zen_mqtt_publish(const char *topic, const uint8_t *payload, uint16_t len,
                              uint8_t qos, bool retain, uint32_t timeout_ms);
 int32_t     zen_mqtt_subscribe(const char *topic, uint8_t qos, uint32_t timeout_ms);

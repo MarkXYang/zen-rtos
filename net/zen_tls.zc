@@ -1,0 +1,839 @@
+// ZenTLS: Freestanding RFC 8446 TLS 1.3 Client in Zen-C
+// Cipher Suite: TLS_CHACHA20_POLY1305_SHA256 (0x1303) + X25519 (0x001D)
+// Runs directly atop net/zen_tcp.zc, net/net_utils.zc (DNS), and
+// net/zen_tls_crypto.zc with zero heap allocation and static record buffers.
+
+import "rtos.h" as rtos;
+
+// ZenTCP, DNS & TLS Crypto hooks
+extern fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
+extern fn zen_tcp_connect(dst_ip: u32, dst_port: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_send(slot: i32, data: u8*, len: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_tcp_close(slot: i32);
+extern fn zen_tcp_slot_state(slot: i32) -> u32;
+
+struct TlsSha256Ctx {
+    state: u32[8];
+    bitlen: u64;
+    buf_len: u32;
+    buf: u8[64];
+}
+
+extern fn zen_sha256_init(ctx: TlsSha256Ctx*);
+extern fn zen_sha256_update(ctx: TlsSha256Ctx*, data: u8*, len: usize);
+extern fn zen_sha256_final(ctx: TlsSha256Ctx*, out: u8*);
+extern fn zen_sha256(data: u8*, len: usize, out: u8*);
+extern fn zen_hmac_sha256(key: u8*, key_len: usize, data: u8*, data_len: usize, out: u8*);
+extern fn zen_hkdf_extract(salt: u8*, salt_len: usize, ikm: u8*, ikm_len: usize, prk: u8*);
+extern fn zen_tls13_hkdf_expand_label(secret: u8*, label: char*,
+                                      ctx: u8*, ctx_len: usize,
+                                      out: u8*, out_len: usize);
+extern fn zen_x25519(out: u8*, scalar: u8*, u_coord: u8*);
+extern fn zen_x25519_base(pub_out: u8*, priv_in: u8*);
+extern fn zen_chacha20_poly1305_seal(key: u8*, nonce: u8*,
+                                     aad: u8*, aad_len: usize,
+                                     pt: u8*, pt_len: usize,
+                                     ct: u8*, tag: u8*);
+extern fn zen_chacha20_poly1305_open(key: u8*, nonce: u8*,
+                                     aad: u8*, aad_len: usize,
+                                     ct: u8*, ct_len: usize,
+                                     tag: u8*, pt: u8*) -> bool;
+
+// Constants (unique TLS_ prefix)
+def TLS_REC_CCS: u8          = 20;
+def TLS_REC_ALERT: u8        = 21;
+def TLS_REC_HANDSHAKE: u8    = 22;
+def TLS_REC_APPDATA: u8      = 23;
+
+def TLS_HS_CLIENT_HELLO: u8  = 1;
+def TLS_HS_SERVER_HELLO: u8  = 2;
+def TLS_HS_NEW_TICKET: u8    = 4;
+def TLS_HS_FINISHED: u8      = 20;
+
+def TLS_TCP_CLOSED: u32      = 0;
+def TLS_RX_CAP: usize        = 16640;
+def TLS_TX_CAP: usize        = 1280;
+def TLS_APP_CAP: usize       = 2048;
+
+// Static TLS 1.3 session state (zero heap)
+let g_tls_sock: i32          = -1;
+let g_tls_connected: bool    = false;
+let g_tls_prng: u32          = 0x7E5A91C3;
+
+let g_tls_tx_key: u8[32];
+let g_tls_tx_iv: u8[12];
+let g_tls_tx_seq: u64        = 0;
+
+let g_tls_rx_key: u8[32];
+let g_tls_rx_iv: u8[12];
+let g_tls_rx_seq: u64        = 0;
+
+let g_tls_hash: TlsSha256Ctx;
+let g_tls_rx_buf: u8[16640];
+let g_tls_tx_buf: u8[1280];
+let g_tls_app_buf: u8[2048];
+let g_tls_app_pos: usize     = 0;
+let g_tls_app_len: usize     = 0;
+let g_https_req_buf: u8[320];
+
+fn tls_strlen(s: char*) -> usize {
+    let n: usize = 0;
+    while s[n] != '\0' {
+        n = n + 1;
+    }
+    return n;
+}
+
+fn tls_wr_be16(p: u8*, v: u16) {
+    p[0] = (u8)(v >> 8);
+    p[1] = (u8)(v & 0xFF);
+}
+
+fn tls_rd_be16(p: u8*) -> u16 {
+    return ((u16)p[0] << 8) | (u16)p[1];
+}
+
+fn tls_rand_bytes(out: u8*, n: usize) {
+    let s: u32 = g_tls_prng ^ (rtos::rtos_get_tick() * (u32)2654435761) ^ (u32)0x9E3779B9;
+    if s == 0 { s = 0x5A17C3E1; }
+    let i: usize = 0;
+    while i < n {
+        s = s ^ (s << 13);
+        s = s ^ (s >> 17);
+        s = s ^ (s << 5);
+        out[i] = (u8)(s & 0xFF);
+        i = i + 1;
+    }
+    g_tls_prng = s;
+}
+
+fn tls_hash_snapshot(out: u8*) {
+    let snap: TlsSha256Ctx = g_tls_hash;
+    zen_sha256_final(&snap, out);
+}
+
+fn tls_derive_key_iv(secret: u8*, key_out: u8*, iv_out: u8*) {
+    zen_tls13_hkdf_expand_label(secret, "key", (u8*)0, 0, key_out, 32);
+    zen_tls13_hkdf_expand_label(secret, "iv",  (u8*)0, 0, iv_out,  12);
+}
+
+fn tls_build_nonce(iv: u8*, seq: u64, out: u8*) {
+    let i: usize = 0;
+    while i < 12 {
+        out[i] = iv[i];
+        i = i + 1;
+    }
+    out[4]  = out[4]  ^ (u8)((seq >> 56) & (u64)0xFF);
+    out[5]  = out[5]  ^ (u8)((seq >> 48) & (u64)0xFF);
+    out[6]  = out[6]  ^ (u8)((seq >> 40) & (u64)0xFF);
+    out[7]  = out[7]  ^ (u8)((seq >> 32) & (u64)0xFF);
+    out[8]  = out[8]  ^ (u8)((seq >> 24) & (u64)0xFF);
+    out[9]  = out[9]  ^ (u8)((seq >> 16) & (u64)0xFF);
+    out[10] = out[10] ^ (u8)((seq >> 8)  & (u64)0xFF);
+    out[11] = out[11] ^ (u8)(seq & (u64)0xFF);
+}
+
+fn tls_drop() {
+    if g_tls_sock >= 0 {
+        zen_tcp_close(g_tls_sock);
+        g_tls_sock = -1;
+    }
+    g_tls_connected = false;
+    g_tls_app_pos   = 0;
+    g_tls_app_len   = 0;
+}
+
+fn tls_tcp_read_exact(dst: u8*, need: usize, timeout_ms: u32) -> i32 {
+    let got: usize = 0;
+    let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
+    while got < need {
+        let now: u32 = rtos::rtos_get_tick();
+        if (i32)(deadline - now) <= 0 {
+            return -2;
+        }
+        let n: i32 = zen_tcp_recv(g_tls_sock, &dst[got], (u16)(need - got), deadline - now);
+        if n == 0 {
+            return 0; // Clean EOF
+        }
+        if n < 0 {
+            if zen_tcp_slot_state(g_tls_sock) == TLS_TCP_CLOSED {
+                return -1;
+            }
+            return -2;
+        }
+        got = got + (usize)n;
+    }
+    return 1;
+}
+
+// Read one raw TLS record into g_tls_rx_buf[0..rlen]
+fn tls_read_record(out_type: u8*, out_len: usize*, timeout_ms: u32) -> i32 {
+    let hdr: u8[5];
+    let rc: i32 = tls_tcp_read_exact(&hdr[0], 5, timeout_ms);
+    if rc <= 0 {
+        return rc;
+    }
+    let rlen: usize = (usize)tls_rd_be16(&hdr[3]);
+    if rlen > TLS_RX_CAP {
+        return -1;
+    }
+    if rlen > 0 {
+        let rc2: i32 = tls_tcp_read_exact(&g_tls_rx_buf[0], rlen, timeout_ms);
+        if rc2 <= 0 {
+            return -1;
+        }
+    }
+    *out_type = hdr[0];
+    *out_len  = rlen;
+    return 1;
+}
+
+// Encrypt & transmit one TLS 1.3 record using current TX key/iv/seq
+fn tls_send_encrypted(inner_type: u8, data: u8*, len: usize, timeout_ms: u32) -> i32 {
+    if len + 1 + 16 + 5 > TLS_TX_CAP {
+        return -1;
+    }
+    let pt_len: usize = len + 1;
+    let rec_len: usize = pt_len + 16;
+
+    // Outer 5-byte record header (also AAD)
+    g_tls_tx_buf[0] = TLS_REC_APPDATA;
+    g_tls_tx_buf[1] = (u8)0x03;
+    g_tls_tx_buf[2] = (u8)0x03;
+    tls_wr_be16(&g_tls_tx_buf[3], (u16)rec_len);
+
+    // Copy plaintext + inner content type
+    let i: usize = 0;
+    while i < len {
+        g_tls_tx_buf[5 + i] = data[i];
+        i = i + 1;
+    }
+    g_tls_tx_buf[5 + len] = inner_type;
+
+    let nonce: u8[12];
+    tls_build_nonce(&g_tls_rx_iv[0], (u64)0, &nonce[0]); // Overwritten next line
+    tls_build_nonce(&g_tls_tx_iv[0], g_tls_tx_seq, &nonce[0]);
+    g_tls_tx_seq = g_tls_tx_seq + (u64)1;
+
+    zen_chacha20_poly1305_seal(&g_tls_tx_key[0], &nonce[0],
+                               &g_tls_tx_buf[0], 5,
+                               &g_tls_tx_buf[5], pt_len,
+                               &g_tls_tx_buf[5], &g_tls_tx_buf[5 + pt_len]);
+
+    if zen_tcp_send(g_tls_sock, &g_tls_tx_buf[0], (u16)(5 + rec_len), timeout_ms) < 0 {
+        return -1;
+    }
+    return (i32)len;
+}
+
+// Decrypt a TLS 1.3 record in-place inside g_tls_rx_buf[0..rlen]
+// Returns decrypted inner content length (>=0) and sets *out_inner_type, or -1 on MAC error
+fn tls_decrypt_record(rlen: usize, out_inner_type: u8*) -> i32 {
+    if rlen < 17 {
+        return -1;
+    }
+    let aad: u8[5];
+    aad[0] = TLS_REC_APPDATA;
+    aad[1] = (u8)0x03;
+    aad[2] = (u8)0x03;
+    tls_wr_be16(&aad[3], (u16)rlen);
+
+    let ct_len: usize = rlen - 16;
+    let nonce: u8[12];
+    tls_build_nonce(&g_tls_rx_iv[0], g_tls_rx_seq, &nonce[0]);
+    g_tls_rx_seq = g_tls_rx_seq + (u64)1;
+
+    if !zen_chacha20_poly1305_open(&g_tls_rx_key[0], &nonce[0],
+                                   &aad[0], 5,
+                                   &g_tls_rx_buf[0], ct_len,
+                                   &g_tls_rx_buf[ct_len], &g_tls_rx_buf[0]) {
+        return -1;
+    }
+
+    // Strip trailing zero padding; last non-zero byte is inner content type
+    let end: usize = ct_len;
+    while end > 0 && g_tls_rx_buf[end - 1] == (u8)0 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return -1;
+    }
+    *out_inner_type = g_tls_rx_buf[end - 1];
+    return (i32)(end - 1);
+}
+
+// Build and send TLS 1.3 ClientHello (SNI + X25519 + ChaCha20-Poly1305)
+fn tls_send_client_hello(host: char*, cli_pub: u8*, timeout_ms: u32) -> i32 {
+    let hlen: usize = tls_strlen(host);
+    if hlen == 0 || hlen > 120 {
+        return -1;
+    }
+    let pos: usize = 9; // 5B record hdr + 4B handshake hdr filled at end
+
+    // Legacy version TLS 1.2 (0x0303)
+    g_tls_tx_buf[pos] = (u8)0x03; pos = pos + 1;
+    g_tls_tx_buf[pos] = (u8)0x03; pos = pos + 1;
+
+    // 32-byte client random
+    tls_rand_bytes(&g_tls_tx_buf[pos], 32);
+    pos = pos + 32;
+
+    // 32-byte legacy session ID (RFC 8446 §D.4 middlebox compatibility)
+    g_tls_tx_buf[pos] = (u8)32; pos = pos + 1;
+    tls_rand_bytes(&g_tls_tx_buf[pos], 32);
+    pos = pos + 32;
+
+    // Cipher suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+    g_tls_tx_buf[pos + 0] = (u8)0x00; g_tls_tx_buf[pos + 1] = (u8)0x02;
+    g_tls_tx_buf[pos + 2] = (u8)0x13; g_tls_tx_buf[pos + 3] = (u8)0x03;
+    pos = pos + 4;
+
+    // Legacy compression methods: null
+    g_tls_tx_buf[pos + 0] = (u8)0x01; g_tls_tx_buf[pos + 1] = (u8)0x00;
+    pos = pos + 2;
+
+    // Extensions length placeholder
+    let ext_len_pos: usize = pos;
+    pos = pos + 2;
+
+    // Ext 1: server_name (SNI, 0x0000)
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x0000); pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)(hlen + 5)); pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)(hlen + 3)); pos = pos + 2;
+    g_tls_tx_buf[pos] = (u8)0x00; pos = pos + 1; // host_name
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)hlen); pos = pos + 2;
+    let i: usize = 0;
+    while i < hlen {
+        g_tls_tx_buf[pos + i] = (u8)host[i];
+        i = i + 1;
+    }
+    pos = pos + hlen;
+
+    // Ext 2: supported_versions (0x002B) -> TLS 1.3 (0x0304)
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x002B); pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)3);      pos = pos + 2;
+    g_tls_tx_buf[pos] = (u8)2;                    pos = pos + 1;
+    g_tls_tx_buf[pos] = (u8)0x03;                 pos = pos + 1;
+    g_tls_tx_buf[pos] = (u8)0x04;                 pos = pos + 1;
+
+    // Ext 3: supported_groups (0x000A) -> x25519 (0x001D)
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x000A); pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)4);      pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)2);      pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x001D); pos = pos + 2;
+
+    // Ext 4: signature_algorithms (0x000D)
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x000D); pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)10);     pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)8);      pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x0403); pos = pos + 2; // ecdsa_secp256r1_sha256
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x0804); pos = pos + 2; // rsa_pss_rsae_sha256
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x0401); pos = pos + 2; // rsa_pkcs1_sha256
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x0807); pos = pos + 2; // ed25519
+
+    // Ext 5: key_share (0x0033) -> x25519 32-byte public key
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x0033); pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)38);     pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)36);     pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)0x001D); pos = pos + 2;
+    tls_wr_be16(&g_tls_tx_buf[pos], (u16)32);     pos = pos + 2;
+    i = 0;
+    while i < 32 {
+        g_tls_tx_buf[pos + i] = cli_pub[i];
+        i = i + 1;
+    }
+    pos = pos + 32;
+
+    // Patch extensions length, handshake header, and record header
+    let ext_len: usize = pos - (ext_len_pos + 2);
+    tls_wr_be16(&g_tls_tx_buf[ext_len_pos], (u16)ext_len);
+
+    let hs_body_len: usize = pos - 9;
+    g_tls_tx_buf[5] = TLS_HS_CLIENT_HELLO;
+    g_tls_tx_buf[6] = (u8)((hs_body_len >> 16) & 0xFF);
+    g_tls_tx_buf[7] = (u8)((hs_body_len >> 8) & 0xFF);
+    g_tls_tx_buf[8] = (u8)(hs_body_len & 0xFF);
+
+    let rec_len: usize = pos - 5;
+    g_tls_tx_buf[0] = TLS_REC_HANDSHAKE;
+    g_tls_tx_buf[1] = (u8)0x03;
+    g_tls_tx_buf[2] = (u8)0x01; // Legacy ClientHello record version 0x0301
+    tls_wr_be16(&g_tls_tx_buf[3], (u16)rec_len);
+
+    // Feed ClientHello handshake message into running SHA-256 transcript
+    zen_sha256_update(&g_tls_hash, &g_tls_tx_buf[5], rec_len);
+
+    if zen_tcp_send(g_tls_sock, &g_tls_tx_buf[0], (u16)pos, timeout_ms) < 0 {
+        return -1;
+    }
+    return 0;
+}
+
+// Parse ServerHello inside g_tls_rx_buf[0..rlen] and extract server X25519 pubkey
+fn tls_parse_server_hello(rlen: usize, srv_pub: u8*) -> bool {
+    if rlen < 44 || g_tls_rx_buf[0] != TLS_HS_SERVER_HELLO {
+        return false;
+    }
+    let hs_len: usize = ((usize)g_tls_rx_buf[1] << 16) | ((usize)g_tls_rx_buf[2] << 8) | (usize)g_tls_rx_buf[3];
+    if 4 + hs_len > rlen {
+        return false;
+    }
+    // Feed exact ServerHello handshake message into transcript
+    zen_sha256_update(&g_tls_hash, &g_tls_rx_buf[0], 4 + hs_len);
+
+    // Skip: 4B hs_hdr + 2B version + 32B random = offset 38
+    let pos: usize = 38;
+    let sid_len: usize = (usize)g_tls_rx_buf[pos];
+    pos = pos + 1 + sid_len;
+    if pos + 5 > 4 + hs_len {
+        return false;
+    }
+    let cipher: u16 = tls_rd_be16(&g_tls_rx_buf[pos]);
+    if cipher != (u16)0x1303 {
+        return false;
+    }
+    pos = pos + 3; // 2B cipher + 1B compression
+    let ext_total: usize = (usize)tls_rd_be16(&g_tls_rx_buf[pos]);
+    pos = pos + 2;
+    let ext_end: usize = pos + ext_total;
+    if ext_end > 4 + hs_len {
+        return false;
+    }
+
+    let got_v13: bool = false;
+    let got_key: bool = false;
+    while pos + 4 <= ext_end {
+        let etype: u16 = tls_rd_be16(&g_tls_rx_buf[pos]);
+        let elen: usize = (usize)tls_rd_be16(&g_tls_rx_buf[pos + 2]);
+        pos = pos + 4;
+        if pos + elen > ext_end {
+            return false;
+        }
+        if etype == (u16)0x002B && elen == 2 {
+            if tls_rd_be16(&g_tls_rx_buf[pos]) == (u16)0x0304 {
+                got_v13 = true;
+            }
+        } else if etype == (u16)0x0033 && elen >= 36 {
+            if tls_rd_be16(&g_tls_rx_buf[pos]) == (u16)0x001D &&
+               tls_rd_be16(&g_tls_rx_buf[pos + 2]) == (u16)32 {
+                let k: usize = 0;
+                while k < 32 {
+                    srv_pub[k] = g_tls_rx_buf[pos + 4 + k];
+                    k = k + 1;
+                }
+                got_key = true;
+            }
+        }
+        pos = pos + elen;
+    }
+    return got_v13 && got_key;
+}
+
+// ===========================================================================
+// Public RFC 8446 TLS 1.3 Client API
+// ===========================================================================
+
+@used
+fn zen_tls_connect(host: char*, port: u16, timeout_ms: u32) -> i32 {
+    if host == (char*)0 || host[0] == '\0' {
+        return -1;
+    }
+    if g_tls_connected || g_tls_sock >= 0 {
+        zen_tls_close();
+    }
+
+    let ip: u32 = 0;
+    if !zen_dns_resolve(host, &ip, timeout_ms) {
+        return -2; // DNS failed
+    }
+    let use_port: u16 = port;
+    if use_port == 0 {
+        use_port = (u16)443;
+    }
+    let slot: i32 = zen_tcp_connect(ip, use_port, timeout_ms);
+    if slot < 0 {
+        return -3; // TCP connect failed
+    }
+
+    g_tls_sock    = slot;
+    g_tls_tx_seq  = (u64)0;
+    g_tls_rx_seq  = (u64)0;
+    g_tls_app_pos = 0;
+    g_tls_app_len = 0;
+    zen_sha256_init(&g_tls_hash);
+
+    // 1. Generate ephemeral X25519 keypair and send ClientHello
+    let cli_priv: u8[32];
+    let cli_pub: u8[32];
+    tls_rand_bytes(&cli_priv[0], 32);
+    zen_x25519_base(&cli_pub[0], &cli_priv[0]);
+
+    if tls_send_client_hello(host, &cli_pub[0], timeout_ms) != 0 {
+        tls_drop();
+        return -4;
+    }
+
+    // 2. Receive ServerHello
+    let rtype: u8 = 0;
+    let rlen: usize = 0;
+    if tls_read_record(&rtype, &rlen, timeout_ms) <= 0 || rtype != TLS_REC_HANDSHAKE {
+        tls_drop();
+        return -5;
+    }
+    let srv_pub: u8[32];
+    if !tls_parse_server_hello(rlen, &srv_pub[0]) {
+        tls_drop();
+        return -6;
+    }
+
+    // 3. RFC 8446 §7.1 Handshake Key Schedule
+    let shared: u8[32];
+    zen_x25519(&shared[0], &cli_priv[0], &srv_pub[0]);
+
+    let zeros32: u8[32];
+    let zi: usize = 0;
+    while zi < 32 { zeros32[zi] = (u8)0; zi = zi + 1; }
+
+    let empty_hash: u8[32];
+    zen_sha256((u8*)0, 0, &empty_hash[0]);
+
+    let early_sec: u8[32];
+    let derived_early: u8[32];
+    let hs_sec: u8[32];
+    zen_hkdf_extract((u8*)0, 0, &zeros32[0], 32, &early_sec[0]);
+    zen_tls13_hkdf_expand_label(&early_sec[0], "derived", &empty_hash[0], 32, &derived_early[0], 32);
+    zen_hkdf_extract(&derived_early[0], 32, &shared[0], 32, &hs_sec[0]);
+
+    let th_sh: u8[32];
+    tls_hash_snapshot(&th_sh[0]);
+
+    let c_hs_sec: u8[32];
+    let s_hs_sec: u8[32];
+    zen_tls13_hkdf_expand_label(&hs_sec[0], "c hs traffic", &th_sh[0], 32, &c_hs_sec[0], 32);
+    zen_tls13_hkdf_expand_label(&hs_sec[0], "s hs traffic", &th_sh[0], 32, &s_hs_sec[0], 32);
+    tls_derive_key_iv(&c_hs_sec[0], &g_tls_tx_key[0], &g_tls_tx_iv[0]);
+    tls_derive_key_iv(&s_hs_sec[0], &g_tls_rx_key[0], &g_tls_rx_iv[0]);
+
+    // 4. Process server encrypted handshake flight until Finished (0x14)
+    let hs_hdr: u8[4];
+    let hs_hdr_got: usize = 0;
+    let hs_type: u8 = 0;
+    let hs_rem: usize = 0;
+    let srv_fin_buf: u8[32];
+    let srv_fin_got: usize = 0;
+    let th_before_sfin: u8[32];
+    let got_sfin: bool = false;
+
+    while !got_sfin {
+        if tls_read_record(&rtype, &rlen, timeout_ms) <= 0 {
+            tls_drop();
+            return -7;
+        }
+        if rtype == TLS_REC_CCS {
+            continue; // Ignore RFC 8446 §D.4 middlebox ChangeCipherSpec
+        }
+        if rtype != TLS_REC_APPDATA {
+            tls_drop();
+            return -8;
+        }
+        let inner_type: u8 = 0;
+        let pt_len: i32 = tls_decrypt_record(rlen, &inner_type);
+        if pt_len < 0 || inner_type != TLS_REC_HANDSHAKE {
+            tls_drop();
+            return -9;
+        }
+
+        // Stream-parse concatenated / multi-record handshake messages
+        let off: usize = 0;
+        while off < (usize)pt_len && !got_sfin {
+            if hs_rem == 0 {
+                while hs_hdr_got < 4 && off < (usize)pt_len {
+                    hs_hdr[hs_hdr_got] = g_tls_rx_buf[off];
+                    hs_hdr_got = hs_hdr_got + 1;
+                    off = off + 1;
+                }
+                if hs_hdr_got < 4 {
+                    break;
+                }
+                hs_type = hs_hdr[0];
+                hs_rem  = ((usize)hs_hdr[1] << 16) | ((usize)hs_hdr[2] << 8) | (usize)hs_hdr[3];
+                hs_hdr_got = 0;
+                if hs_type == TLS_HS_FINISHED {
+                    if hs_rem != 32 {
+                        tls_drop();
+                        return -10;
+                    }
+                    tls_hash_snapshot(&th_before_sfin[0]);
+                    srv_fin_got = 0;
+                }
+                zen_sha256_update(&g_tls_hash, &hs_hdr[0], 4);
+            }
+            if hs_rem > 0 && off < (usize)pt_len {
+                let take: usize = (usize)pt_len - off;
+                if take > hs_rem {
+                    take = hs_rem;
+                }
+                if hs_type == TLS_HS_FINISHED {
+                    let k: usize = 0;
+                    while k < take && srv_fin_got < 32 {
+                        srv_fin_buf[srv_fin_got] = g_tls_rx_buf[off + k];
+                        srv_fin_got = srv_fin_got + 1;
+                        k = k + 1;
+                    }
+                }
+                zen_sha256_update(&g_tls_hash, &g_tls_rx_buf[off], take);
+                off    = off + take;
+                hs_rem = hs_rem - take;
+                if hs_type == TLS_HS_FINISHED && hs_rem == 0 {
+                    got_sfin = true;
+                }
+            }
+        }
+    }
+
+    // 5. Verify Server Finished HMAC-SHA256
+    let s_fin_key: u8[32];
+    let exp_sfin: u8[32];
+    zen_tls13_hkdf_expand_label(&s_hs_sec[0], "finished", (u8*)0, 0, &s_fin_key[0], 32);
+    zen_hmac_sha256(&s_fin_key[0], 32, &th_before_sfin[0], 32, &exp_sfin[0]);
+    let diff: u8 = 0;
+    let fi: usize = 0;
+    while fi < 32 {
+        diff = diff | (exp_sfin[fi] ^ srv_fin_buf[fi]);
+        fi = fi + 1;
+    }
+    if diff != 0 {
+        tls_drop();
+        return -11; // Server Finished MAC mismatch
+    }
+
+    // 6. Derive Application Traffic Secrets & send Client Finished
+    let th_sfin: u8[32];
+    tls_hash_snapshot(&th_sfin[0]);
+
+    let derived_hs: u8[32];
+    let master_sec: u8[32];
+    let c_app_sec: u8[32];
+    let s_app_sec: u8[32];
+    zen_tls13_hkdf_expand_label(&hs_sec[0], "derived", &empty_hash[0], 32, &derived_hs[0], 32);
+    zen_hkdf_extract(&derived_hs[0], 32, &zeros32[0], 32, &master_sec[0]);
+    zen_tls13_hkdf_expand_label(&master_sec[0], "c ap traffic", &th_sfin[0], 32, &c_app_sec[0], 32);
+    zen_tls13_hkdf_expand_label(&master_sec[0], "s ap traffic", &th_sfin[0], 32, &s_app_sec[0], 32);
+
+    // Send middlebox ChangeCipherSpec
+    let ccs: u8[6];
+    ccs[0] = TLS_REC_CCS; ccs[1] = (u8)0x03; ccs[2] = (u8)0x03;
+    ccs[3] = (u8)0x00;    ccs[4] = (u8)0x01; ccs[5] = (u8)0x01;
+    let _rc_ccs: i32 = zen_tcp_send(g_tls_sock, &ccs[0], (u16)6, timeout_ms);
+
+    // Build and send encrypted Client Finished using handshake TX key
+    let c_fin_key: u8[32];
+    let c_fin_msg: u8[36];
+    zen_tls13_hkdf_expand_label(&c_hs_sec[0], "finished", (u8*)0, 0, &c_fin_key[0], 32);
+    c_fin_msg[0] = TLS_HS_FINISHED;
+    c_fin_msg[1] = (u8)0; c_fin_msg[2] = (u8)0; c_fin_msg[3] = (u8)32;
+    zen_hmac_sha256(&c_fin_key[0], 32, &th_sfin[0], 32, &c_fin_msg[4]);
+    if tls_send_encrypted(TLS_REC_HANDSHAKE, &c_fin_msg[0], 36, timeout_ms) < 0 {
+        tls_drop();
+        return -12;
+    }
+
+    // 7. Switch to Application Traffic Keys and reset sequence numbers
+    tls_derive_key_iv(&c_app_sec[0], &g_tls_tx_key[0], &g_tls_tx_iv[0]);
+    tls_derive_key_iv(&s_app_sec[0], &g_tls_rx_key[0], &g_tls_rx_iv[0]);
+    g_tls_tx_seq    = (u64)0;
+    g_tls_rx_seq    = (u64)0;
+    g_tls_connected = true;
+    return 0;
+}
+
+@used
+fn zen_tls_send(data: u8*, len: u16, timeout_ms: u32) -> i32 {
+    if !g_tls_connected || g_tls_sock < 0 || data == (u8*)0 {
+        return -1;
+    }
+    let sent: usize = 0;
+    let total: usize = (usize)len;
+    while sent < total {
+        let chunk: usize = total - sent;
+        if chunk > 1024 {
+            chunk = 1024;
+        }
+        if tls_send_encrypted(TLS_REC_APPDATA, &data[sent], chunk, timeout_ms) < 0 {
+            tls_drop();
+            return -1;
+        }
+        sent = sent + chunk;
+    }
+    return (i32)sent;
+}
+
+@used
+fn zen_tls_recv(buf: u8*, cap: u16, timeout_ms: u32) -> i32 {
+    if !g_tls_connected || g_tls_sock < 0 || buf == (u8*)0 || cap == 0 {
+        return -1;
+    }
+
+    // Serve any buffered decrypted bytes first
+    if g_tls_app_pos < g_tls_app_len {
+        let avail: usize = g_tls_app_len - g_tls_app_pos;
+        if avail > (usize)cap {
+            avail = (usize)cap;
+        }
+        let i: usize = 0;
+        while i < avail {
+            buf[i] = g_tls_app_buf[g_tls_app_pos + i];
+            i = i + 1;
+        }
+        g_tls_app_pos = g_tls_app_pos + avail;
+        if g_tls_app_pos == g_tls_app_len {
+            g_tls_app_pos = 0;
+            g_tls_app_len = 0;
+        }
+        return (i32)avail;
+    }
+
+    let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
+    while true {
+        let now: u32 = rtos::rtos_get_tick();
+        if (i32)(deadline - now) <= 0 {
+            return -2; // Timeout
+        }
+        let rtype: u8 = 0;
+        let rlen: usize = 0;
+        let rc: i32 = tls_read_record(&rtype, &rlen, deadline - now);
+        if rc == 0 {
+            tls_drop();
+            return 0; // Clean EOF
+        }
+        if rc < 0 {
+            return rc;
+        }
+        if rtype == TLS_REC_CCS {
+            continue;
+        }
+        if rtype != TLS_REC_APPDATA {
+            tls_drop();
+            return -1;
+        }
+        let inner_type: u8 = 0;
+        let pt_len: i32 = tls_decrypt_record(rlen, &inner_type);
+        if pt_len < 0 {
+            tls_drop();
+            return -1;
+        }
+        if inner_type == TLS_REC_HANDSHAKE {
+            // Ignore post-handshake NewSessionTicket records
+            continue;
+        }
+        if inner_type == TLS_REC_ALERT {
+            tls_drop();
+            return 0; // close_notify or alert -> EOF
+        }
+        if inner_type == TLS_REC_APPDATA && pt_len > 0 {
+            let take: usize = (usize)pt_len;
+            if take > (usize)cap {
+                take = (usize)cap;
+            }
+            let i: usize = 0;
+            while i < take {
+                buf[i] = g_tls_rx_buf[i];
+                i = i + 1;
+            }
+            // Buffer remaining plaintext bytes for next zen_tls_recv() call
+            let rem: usize = (usize)pt_len - take;
+            if rem > TLS_APP_CAP {
+                rem = TLS_APP_CAP;
+            }
+            i = 0;
+            while i < rem {
+                g_tls_app_buf[i] = g_tls_rx_buf[take + i];
+                i = i + 1;
+            }
+            g_tls_app_pos = 0;
+            g_tls_app_len = rem;
+            return (i32)take;
+        }
+    }
+    return -2;
+}
+
+@used
+fn zen_tls_close() {
+    if g_tls_connected && g_tls_sock >= 0 {
+        // Send encrypted close_notify alert (warning=1, close_notify=0)
+        let alert: u8[2];
+        alert[0] = (u8)1;
+        alert[1] = (u8)0;
+        let _rc: i32 = tls_send_encrypted(TLS_REC_ALERT, &alert[0], 2, 500);
+    }
+    tls_drop();
+}
+
+@used
+fn zen_tls_is_connected() -> bool {
+    return g_tls_connected && g_tls_sock >= 0 &&
+           zen_tcp_slot_state(g_tls_sock) != TLS_TCP_CLOSED;
+}
+
+// ===========================================================================
+// HTTPS/1.1 GET Client Helper (default port 443)
+// ===========================================================================
+
+fn tls_append_str(dst: u8*, pos: usize, cap: usize, s: char*) -> usize {
+    let p: usize = pos;
+    let i: usize = 0;
+    while s[i] != '\0' && p < cap {
+        dst[p] = (u8)s[i];
+        p = p + 1;
+        i = i + 1;
+    }
+    return p;
+}
+
+@used
+fn zen_https_get(host: char*, port: u16, path: char*,
+                 out_buf: u8*, cap: u16, timeout_ms: u32) -> i32 {
+    if host == (char*)0 || out_buf == (u8*)0 || cap < 2 {
+        return -1;
+    }
+    let use_port: u16 = port;
+    if use_port == 0 {
+        use_port = (u16)443;
+    }
+    let use_path: char* = path;
+    if use_path == (char*)0 || use_path[0] == '\0' {
+        use_path = "/";
+    }
+
+    let rc: i32 = zen_tls_connect(host, use_port, timeout_ms);
+    if rc != 0 {
+        return rc;
+    }
+
+    let pos: usize = 0;
+    pos = tls_append_str(&g_https_req_buf[0], pos, 319, "GET ");
+    pos = tls_append_str(&g_https_req_buf[0], pos, 319, use_path);
+    pos = tls_append_str(&g_https_req_buf[0], pos, 319, " HTTP/1.1\r\nHost: ");
+    pos = tls_append_str(&g_https_req_buf[0], pos, 319, host);
+    pos = tls_append_str(&g_https_req_buf[0], pos, 319, "\r\nUser-Agent: ZenRTOS/1.0\r\nConnection: close\r\n\r\n");
+
+    if zen_tls_send(&g_https_req_buf[0], (u16)pos, timeout_ms) < 0 {
+        zen_tls_close();
+        return -20;
+    }
+
+    let total: usize = 0;
+    let max_read: usize = (usize)cap - 1;
+    while total < max_read {
+        let n: i32 = zen_tls_recv(&out_buf[total], (u16)(max_read - total), timeout_ms);
+        if n <= 0 {
+            break;
+        }
+        total = total + (usize)n;
+    }
+    out_buf[total] = (u8)0;
+    zen_tls_close();
+    return (i32)total;
+}

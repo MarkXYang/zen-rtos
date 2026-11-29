@@ -29,6 +29,7 @@ int32_t     zen_ws_parse_frame(const uint8_t *in, size_t in_len,
 
 // High-level RFC 6455 WebSocket Client API (ws://host[:port]/path over ZenTCP)
 int32_t     zen_ws_connect(const char *host, uint16_t port, const char *path, uint32_t timeout_ms);
+int32_t     zen_ws_connect_tls(const char *host, uint16_t port, const char *path, uint32_t timeout_ms);
 int32_t     zen_ws_send(uint8_t opcode, const uint8_t *data, uint16_t len, uint32_t timeout_ms);
 int32_t     zen_ws_send_text(const char *text, uint32_t timeout_ms);
 int32_t     zen_ws_send_bin(const uint8_t *data, uint16_t len, uint32_t timeout_ms);

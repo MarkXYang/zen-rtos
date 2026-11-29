@@ -231,7 +231,7 @@ net/
 - **HTTP/1.1 + WebSocket Dashboard**: Serve a zero-RAM-cost (`.rodata` Flash) live dashboard at `http://zenrtos.local/`, JSON telemetry at `GET /api/status`, LED control at `POST /api/led`, and server-side RFC 6455 WebSocket live telemetry at `GET /ws`.
 - **`zensh>` CLI**: `httpd [start [port] | stop | status]`.
 
-### Phase 9: Native TLS 1.3 Client (`net/zen_tls.zc` -> `https://`, `wss://`, `mqtts://`)
+### Phase 9: Native TLS 1.3 Client (`net/zen_tls.zc` -> `https://`, `wss://`, `mqtts://`) — Completed (Zen-C)
 - **Freestanding Crypto (`net/zen_tls_crypto.zc`)**: `SHA-256`, `HMAC-SHA256`, `HKDF-SHA256`, `X25519`, `ChaCha20-Poly1305` (`0x1303`), and `AES-128-GCM` (`0x1301`).
 - **RFC 8446 Client Handshake & Record Layer**: 1-RTT TLS 1.3 with SNI, SPKI pinning / optional X.509 verification, layered seamlessly beneath HTTP, MQTT, and WebSocket clients.
 

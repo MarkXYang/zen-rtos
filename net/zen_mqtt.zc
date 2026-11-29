@@ -14,6 +14,11 @@ extern fn zen_tcp_send(slot: i32, data: u8*, len: u16, timeout_ms: u32) -> i32;
 extern fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32;
 extern fn zen_tcp_close(slot: i32);
 extern fn zen_tcp_slot_state(slot: i32) -> u32;
+extern fn zen_tls_connect(host: char*, port: u16, timeout_ms: u32) -> i32;
+extern fn zen_tls_send(data: u8*, len: u16, timeout_ms: u32) -> i32;
+extern fn zen_tls_recv(buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_tls_close();
+extern fn zen_tls_is_connected() -> bool;
 
 // Packet type constants (unique MQTT_ prefix across Zen-C translation units)
 def MQTT_PKT_CONNECT: u8      = 1;
@@ -34,6 +39,7 @@ def MQTT_TOPIC_CAP: usize     = 128;
 
 // Static client state (zero heap, minimal task stack footprint)
 let g_mqtt_sock: i32          = -1;
+let g_mqtt_use_tls: bool      = false;
 let g_mqtt_connected: bool    = false;
 let g_mqtt_port: u16          = 1883;
 let g_mqtt_keepalive: u16     = 60;
@@ -397,18 +403,26 @@ fn zen_mqtt_build_unsubscribe(buf: u8*, cap: usize,
 // ===========================================================================
 
 fn mqtt_drop_session() {
-    if g_mqtt_sock >= 0 {
+    if g_mqtt_use_tls {
+        zen_tls_close();
+        g_mqtt_use_tls = false;
+    } else if g_mqtt_sock >= 0 {
         zen_tcp_close(g_mqtt_sock);
-        g_mqtt_sock = -1;
     }
+    g_mqtt_sock = -1;
     g_mqtt_connected = false;
 }
 
 fn mqtt_send_raw(data: u8*, len: usize, timeout_ms: u32) -> i32 {
-    if g_mqtt_sock < 0 || len == 0 {
+    if (!g_mqtt_use_tls && g_mqtt_sock < 0) || len == 0 {
         return -1;
     }
-    let n: i32 = zen_tcp_send(g_mqtt_sock, data, (u16)len, timeout_ms);
+    let n: i32 = 0;
+    if g_mqtt_use_tls {
+        n = zen_tls_send(data, (u16)len, timeout_ms);
+    } else {
+        n = zen_tcp_send(g_mqtt_sock, data, (u16)len, timeout_ms);
+    }
     if n < 0 {
         mqtt_drop_session();
         return -1;
@@ -418,7 +432,7 @@ fn mqtt_send_raw(data: u8*, len: usize, timeout_ms: u32) -> i32 {
     return n;
 }
 
-// Read exact byte count from TCP stream before deadline.
+// Read exact byte count from TCP/TLS stream before deadline.
 // Returns 1 on success, 0 on timeout (only valid when reading byte 0), -1 on EOF/error.
 fn mqtt_read_exact(dst: u8*, need: usize, timeout_ms: u32, allow_idle_timeout: bool) -> i32 {
     let got: usize = 0;
@@ -431,13 +445,24 @@ fn mqtt_read_exact(dst: u8*, need: usize, timeout_ms: u32, allow_idle_timeout: b
         } else if got > 0 || !allow_idle_timeout {
             return -1;
         }
-        let n: i32 = zen_tcp_recv(g_mqtt_sock, &dst[got], (u16)(need - got), rem);
+        let n: i32 = 0;
+        if g_mqtt_use_tls {
+            n = zen_tls_recv(&dst[got], (u16)(need - got), rem);
+        } else {
+            n = zen_tcp_recv(g_mqtt_sock, &dst[got], (u16)(need - got), rem);
+        }
         if n == 0 {
             mqtt_drop_session();
             return -1; // Clean EOF from broker
         }
         if n < 0 {
-            if zen_tcp_slot_state(g_mqtt_sock) == MQTT_TCP_CLOSED {
+            let dead: bool = false;
+            if g_mqtt_use_tls {
+                dead = !zen_tls_is_connected();
+            } else {
+                dead = (zen_tcp_slot_state(g_mqtt_sock) == MQTT_TCP_CLOSED);
+            }
+            if dead {
                 mqtt_drop_session();
                 return -1;
             }
@@ -614,37 +639,45 @@ fn zen_mqtt_set_callback(cb: void*) {
     g_mqtt_cb = cb;
 }
 
-@used
-fn zen_mqtt_connect(host: char*, port: u16,
-                    client_id: char*, user: char*, pass: char*,
-                    keepalive_sec: u16, timeout_ms: u32) -> i32 {
+fn mqtt_connect_impl(host: char*, port: u16,
+                     client_id: char*, user: char*, pass: char*,
+                     keepalive_sec: u16, timeout_ms: u32, use_tls: bool) -> i32 {
     if host == (char*)0 || host[0] == '\0' {
         return -1;
     }
-    if g_mqtt_connected || g_mqtt_sock >= 0 {
+    if g_mqtt_connected || g_mqtt_sock >= 0 || g_mqtt_use_tls {
         zen_mqtt_disconnect();
-    }
-
-    let ip: u32 = 0;
-    if !zen_dns_resolve(host, &ip, timeout_ms) {
-        return -2; // DNS failed
     }
 
     let use_port: u16 = port;
     if use_port == 0 {
-        use_port = (u16)1883;
+        if use_tls { use_port = (u16)8883; } else { use_port = (u16)1883; }
     }
     let ka: u16 = keepalive_sec;
     if ka == 0 {
         ka = (u16)60;
     }
 
-    let slot: i32 = zen_tcp_connect(ip, use_port, timeout_ms);
-    if slot < 0 {
-        return -3; // TCP connect failed
+    if use_tls {
+        let trc: i32 = zen_tls_connect(host, use_port, timeout_ms);
+        if trc != 0 {
+            return trc;
+        }
+        g_mqtt_use_tls = true;
+        g_mqtt_sock    = 0;
+    } else {
+        let ip: u32 = 0;
+        if !zen_dns_resolve(host, &ip, timeout_ms) {
+            return -2; // DNS failed
+        }
+        let slot: i32 = zen_tcp_connect(ip, use_port, timeout_ms);
+        if slot < 0 {
+            return -3; // TCP connect failed
+        }
+        g_mqtt_use_tls = false;
+        g_mqtt_sock    = slot;
     }
 
-    g_mqtt_sock      = slot;
     g_mqtt_port      = use_port;
     g_mqtt_keepalive = ka;
     g_mqtt_tx_cnt    = 0;
@@ -675,6 +708,20 @@ fn zen_mqtt_connect(host: char*, port: u16,
 
     g_mqtt_connected = true;
     return 0;
+}
+
+@used
+fn zen_mqtt_connect(host: char*, port: u16,
+                    client_id: char*, user: char*, pass: char*,
+                    keepalive_sec: u16, timeout_ms: u32) -> i32 {
+    return mqtt_connect_impl(host, port, client_id, user, pass, keepalive_sec, timeout_ms, false);
+}
+
+@used
+fn zen_mqtt_connect_tls(host: char*, port: u16,
+                        client_id: char*, user: char*, pass: char*,
+                        keepalive_sec: u16, timeout_ms: u32) -> i32 {
+    return mqtt_connect_impl(host, port, client_id, user, pass, keepalive_sec, timeout_ms, true);
 }
 
 @used
@@ -814,8 +861,13 @@ fn zen_mqtt_disconnect() {
 
 @used
 fn zen_mqtt_is_connected() -> bool {
-    return g_mqtt_connected && g_mqtt_sock >= 0 &&
-           zen_tcp_slot_state(g_mqtt_sock) != MQTT_TCP_CLOSED;
+    if !g_mqtt_connected {
+        return false;
+    }
+    if g_mqtt_use_tls {
+        return zen_tls_is_connected();
+    }
+    return g_mqtt_sock >= 0 && zen_tcp_slot_state(g_mqtt_sock) != MQTT_TCP_CLOSED;
 }
 
 @used

@@ -15,6 +15,11 @@ extern fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32;
 extern fn zen_tcp_close(slot: i32);
 extern fn zen_tcp_slot_state(slot: i32) -> u32;
 extern fn wpa2_sha1_vec(num_elem: usize, addr: u8**, len: usize*, mac: u8*);
+extern fn zen_tls_connect(host: char*, port: u16, timeout_ms: u32) -> i32;
+extern fn zen_tls_send(data: u8*, len: u16, timeout_ms: u32) -> i32;
+extern fn zen_tls_recv(buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_tls_close();
+extern fn zen_tls_is_connected() -> bool;
 
 // Constants (unique WS_ prefix across Zen-C translation units)
 def WS_OP_CONT: u8     = 0x0;
@@ -30,6 +35,7 @@ def WS_HDR_CAP: usize  = 512;
 
 // Static client state (zero heap, minimal task stack usage)
 let g_ws_sock: i32       = -1;
+let g_ws_use_tls: bool   = false;
 let g_ws_connected: bool = false;
 let g_ws_port: u16       = 80;
 let g_ws_tx_cnt: u32     = 0;
@@ -299,14 +305,24 @@ fn zen_ws_parse_frame(input: u8*, in_len: usize,
 // ===========================================================================
 
 fn ws_drop_session() {
-    if g_ws_sock >= 0 {
+    if g_ws_use_tls {
+        zen_tls_close();
+        g_ws_use_tls = false;
+    } else if g_ws_sock >= 0 {
         zen_tcp_close(g_ws_sock);
-        g_ws_sock = -1;
     }
+    g_ws_sock = -1;
     g_ws_connected = false;
 }
 
-// Read exact bytes from TCP stream.
+fn ws_io_send(data: u8*, len: u16, timeout_ms: u32) -> i32 {
+    if g_ws_use_tls {
+        return zen_tls_send(data, len, timeout_ms);
+    }
+    return zen_tcp_send(g_ws_sock, data, len, timeout_ms);
+}
+
+// Read exact bytes from TCP/TLS stream.
 // Returns 1 on success, -2 on idle timeout (if allow_idle and got==0), 0 on clean EOF, -1 on error.
 fn ws_read_exact(dst: u8*, need: usize, timeout_ms: u32, allow_idle: bool) -> i32 {
     let got: usize = 0;
@@ -319,13 +335,24 @@ fn ws_read_exact(dst: u8*, need: usize, timeout_ms: u32, allow_idle: bool) -> i3
         } else if got > 0 || !allow_idle {
             return -2;
         }
-        let n: i32 = zen_tcp_recv(g_ws_sock, &dst[got], (u16)(need - got), rem);
+        let n: i32 = 0;
+        if g_ws_use_tls {
+            n = zen_tls_recv(&dst[got], (u16)(need - got), rem);
+        } else {
+            n = zen_tcp_recv(g_ws_sock, &dst[got], (u16)(need - got), rem);
+        }
         if n == 0 {
             ws_drop_session();
             return 0; // Clean EOF
         }
         if n < 0 {
-            if zen_tcp_slot_state(g_ws_sock) == WS_TCP_CLOSED {
+            let dead: bool = false;
+            if g_ws_use_tls {
+                dead = !zen_tls_is_connected();
+            } else {
+                dead = (zen_tcp_slot_state(g_ws_sock) == WS_TCP_CLOSED);
+            }
+            if dead {
                 ws_drop_session();
                 return -1;
             }
@@ -389,35 +416,43 @@ fn ws_verify_accept_header(hdrs: u8*, hlen: usize, expected: char*) -> bool {
 // Public High-Level RFC 6455 WebSocket Client API
 // ===========================================================================
 
-@used
-fn zen_ws_connect(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32 {
+fn ws_connect_impl(host: char*, port: u16, path: char*, timeout_ms: u32, use_tls: bool) -> i32 {
     if host == (char*)0 || host[0] == '\0' {
         return -1;
     }
-    if g_ws_connected || g_ws_sock >= 0 {
+    if g_ws_connected || g_ws_sock >= 0 || g_ws_use_tls {
         zen_ws_close();
-    }
-
-    let ip: u32 = 0;
-    if !zen_dns_resolve(host, &ip, timeout_ms) {
-        return -2; // DNS failed
     }
 
     let use_port: u16 = port;
     if use_port == 0 {
-        use_port = (u16)80;
+        if use_tls { use_port = (u16)443; } else { use_port = (u16)80; }
     }
     let use_path: char* = path;
     if use_path == (char*)0 || use_path[0] == '\0' {
         use_path = "/";
     }
 
-    let slot: i32 = zen_tcp_connect(ip, use_port, timeout_ms);
-    if slot < 0 {
-        return -3; // TCP connect failed
+    if use_tls {
+        let trc: i32 = zen_tls_connect(host, use_port, timeout_ms);
+        if trc != 0 {
+            return trc;
+        }
+        g_ws_use_tls = true;
+        g_ws_sock    = 0;
+    } else {
+        let ip: u32 = 0;
+        if !zen_dns_resolve(host, &ip, timeout_ms) {
+            return -2; // DNS failed
+        }
+        let slot: i32 = zen_tcp_connect(ip, use_port, timeout_ms);
+        if slot < 0 {
+            return -3; // TCP connect failed
+        }
+        g_ws_use_tls = false;
+        g_ws_sock    = slot;
     }
 
-    g_ws_sock   = slot;
     g_ws_port   = use_port;
     g_ws_tx_cnt = 0;
     g_ws_rx_cnt = 0;
@@ -442,7 +477,7 @@ fn zen_ws_connect(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32 {
     pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, use_path);
     pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, " HTTP/1.1\r\nHost: ");
     pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, host);
-    if use_port != 80 {
+    if (!use_tls && use_port != 80) || (use_tls && use_port != 443) {
         pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP, ":");
         pos = ws_append_u16(&g_ws_tx_buf[0], pos, WS_TX_CAP, use_port);
     }
@@ -452,13 +487,12 @@ fn zen_ws_connect(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32 {
     pos = ws_append_str(&g_ws_tx_buf[0], pos, WS_TX_CAP,
                         "\r\nSec-WebSocket-Version: 13\r\n\r\n");
 
-    if zen_tcp_send(g_ws_sock, &g_ws_tx_buf[0], (u16)pos, timeout_ms) < 0 {
+    if ws_io_send(&g_ws_tx_buf[0], (u16)pos, timeout_ms) < 0 {
         ws_drop_session();
         return -5;
     }
 
-    // Read HTTP response headers 1 byte at a time until "\r\n\r\n" so any
-    // immediately following WebSocket frames stay intact in ZenTCP's RX ring.
+    // Read HTTP response headers 1 byte at a time until "\r\n\r\n"
     let hlen: usize = 0;
     let found_end: bool = false;
     let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
@@ -486,7 +520,7 @@ fn zen_ws_connect(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32 {
 
     if !found_end || !ws_verify_accept_header(&g_ws_hdr_buf[0], hlen, &expected_accept[0]) {
         ws_drop_session();
-        return -6; // Handshake / Sec-WebSocket-Accept verification failed
+        return -6;
     }
 
     g_ws_connected = true;
@@ -494,8 +528,18 @@ fn zen_ws_connect(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32 {
 }
 
 @used
+fn zen_ws_connect(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32 {
+    return ws_connect_impl(host, port, path, timeout_ms, false);
+}
+
+@used
+fn zen_ws_connect_tls(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32 {
+    return ws_connect_impl(host, port, path, timeout_ms, true);
+}
+
+@used
 fn zen_ws_send(opcode: u8, data: u8*, len: u16, timeout_ms: u32) -> i32 {
-    if !g_ws_connected || g_ws_sock < 0 {
+    if !g_ws_connected || (!g_ws_use_tls && g_ws_sock < 0) {
         return -1;
     }
     let mkey: u8[4];
@@ -504,7 +548,7 @@ fn zen_ws_send(opcode: u8, data: u8*, len: u16, timeout_ms: u32) -> i32 {
     if flen == 0 {
         return -2;
     }
-    if zen_tcp_send(g_ws_sock, &g_ws_tx_buf[0], (u16)flen, timeout_ms) < 0 {
+    if ws_io_send(&g_ws_tx_buf[0], (u16)flen, timeout_ms) < 0 {
         ws_drop_session();
         return -3;
     }
@@ -675,8 +719,13 @@ fn zen_ws_close() {
 
 @used
 fn zen_ws_is_connected() -> bool {
-    return g_ws_connected && g_ws_sock >= 0 &&
-           zen_tcp_slot_state(g_ws_sock) != WS_TCP_CLOSED;
+    if !g_ws_connected {
+        return false;
+    }
+    if g_ws_use_tls {
+        return zen_tls_is_connected();
+    }
+    return g_ws_sock >= 0 && zen_tcp_slot_state(g_ws_sock) != WS_TCP_CLOSED;
 }
 
 @used

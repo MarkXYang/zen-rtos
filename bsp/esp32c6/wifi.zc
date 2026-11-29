@@ -141,6 +141,14 @@ extern fn zen_httpd_get_port() -> u16;
 extern fn zen_httpd_get_req_count() -> u32;
 extern fn zen_httpd_get_ws_count() -> u32;
 
+// ZenTLS Phase 9 RFC 8446 TLS 1.3 Client API (net/zen_tls.zc, zen_mqtt.zc, zen_ws.zc)
+extern fn zen_https_get(host: char*, port: u16, path: char*,
+                        out_buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_mqtt_connect_tls(host: char*, port: u16,
+                               client_id: char*, user: char*, pass: char*,
+                               keepalive_sec: u16, timeout_ms: u32) -> i32;
+extern fn zen_ws_connect_tls(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32;
+
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
 
@@ -1532,9 +1540,184 @@ fn cmd_httpd(cmd: char*) {
     bsp_uart_puts("Usage: httpd [start [port] | stop | status]\n");
 }
 
+fn cmd_https(cmd: char*) {
+    if !wifi_starts_with(cmd, "https get ") {
+        bsp_uart_puts("Usage: https get <host> [path] [port]\n");
+        return;
+    }
+    if !zen_net_is_up() {
+        bsp_uart_puts("Network interface is DOWN.\n");
+        return;
+    }
+    let arg: char* = &cmd[10];
+    let host: char[64];
+    if wifi_copy_token(arg, &host[0], 64) == 0 {
+        bsp_uart_puts("Usage: https get <host> [path] [port]\n");
+        return;
+    }
+    let path: char[64];
+    let p_path: char* = wifi_skip_token(arg);
+    let port: u32 = 443;
+    if p_path[0] != '\0' {
+        let _pl: u32 = wifi_copy_token(p_path, &path[0], 64);
+        let p_port: char* = wifi_skip_token(p_path);
+        if p_port[0] != '\0' {
+            let parsed: u32 = 0;
+            if wifi_parse_u32(p_port, &parsed) && parsed > 0 && parsed <= 65535 {
+                port = parsed;
+            }
+        }
+    } else {
+        path[0] = '/';
+        path[1] = '\0';
+    }
+
+    bsp_uart_puts("HTTPS GET (TLS 1.3) https://");
+    bsp_uart_puts(&host[0]);
+    if port != 443 {
+        bsp_uart_putc(':');
+        bsp_uart_putdec(port);
+    }
+    bsp_uart_puts(&path[0]);
+    bsp_uart_puts(" ...\n");
+
+    let n: i32 = zen_https_get(&host[0], (u16)port, &path[0], &g_http_rx_buf[0], (u16)1024, 6000);
+    if n < 0 {
+        bsp_uart_puts("HTTPS GET failed (err=");
+        wifi_put_i32(n);
+        bsp_uart_puts(")\n");
+        return;
+    }
+    bsp_uart_puts("--- HTTPS Response (");
+    bsp_uart_putdec((u32)n);
+    bsp_uart_puts(" B) ---\n");
+    let i: i32 = 0;
+    while i < n {
+        bsp_uart_putc((char)g_http_rx_buf[i]);
+        if (i & 63) == 63 {
+            rtos::rtos_delay(2);
+        }
+        i = i + 1;
+    }
+    bsp_uart_puts("\n--- End HTTPS ---\n");
+}
+
+fn cmd_mqtts(cmd: char*) {
+    if !wifi_starts_with(cmd, "mqtts connect ") {
+        bsp_uart_puts("Usage: mqtts connect <broker> [port] [client_id] [user] [pass]\n");
+        return;
+    }
+    if !zen_net_is_up() {
+        bsp_uart_puts("Network interface is DOWN.\n");
+        return;
+    }
+    let arg: char* = &cmd[14];
+    let broker: char[64];
+    if wifi_copy_token(arg, &broker[0], 64) == 0 {
+        bsp_uart_puts("Usage: mqtts connect <broker> [port] [client_id] [user] [pass]\n");
+        return;
+    }
+    let port: u32 = 8883;
+    let cid: char[48]; cid[0] = '\0';
+    let user: char[32]; user[0] = '\0';
+    let pass: char[32]; pass[0] = '\0';
+    let p2: char* = wifi_skip_token(arg);
+    if p2[0] != '\0' {
+        let parsed: u32 = 0;
+        if wifi_parse_u32(p2, &parsed) && parsed > 0 && parsed <= 65535 {
+            port = parsed;
+            let p3: char* = wifi_skip_token(p2);
+            if p3[0] != '\0' {
+                let _l3: u32 = wifi_copy_token(p3, &cid[0], 48);
+                let p4: char* = wifi_skip_token(p3);
+                if p4[0] != '\0' {
+                    let _l4: u32 = wifi_copy_token(p4, &user[0], 32);
+                    let p5: char* = wifi_skip_token(p4);
+                    if p5[0] != '\0' {
+                        let _l5: u32 = wifi_copy_token(p5, &pass[0], 32);
+                    }
+                }
+            }
+        } else {
+            let _l2: u32 = wifi_copy_token(p2, &cid[0], 48);
+        }
+    }
+    zen_mqtt_set_callback((void*)shell_mqtt_on_msg);
+    let rc: i32 = zen_mqtt_connect_tls(&broker[0], (u16)port,
+                                       &cid[0], &user[0], &pass[0], (u16)60, 6000);
+    if rc == 0 {
+        bsp_uart_puts("[mqtts] Connected (TLS 1.3) to ");
+        bsp_uart_puts(&broker[0]);
+        bsp_uart_putc(':');
+        bsp_uart_putdec(port);
+        bsp_uart_puts(" (CONNACK ok, use 'mqtt pub/sub/ping/disconnect')\n");
+    } else {
+        bsp_uart_puts("[mqtts] Connect failed (err=");
+        wifi_put_i32(rc);
+        bsp_uart_puts(")\n");
+    }
+}
+
+fn cmd_wss(cmd: char*) {
+    if !wifi_starts_with(cmd, "wss connect ") {
+        bsp_uart_puts("Usage: wss connect <host> [port] [path]\n");
+        return;
+    }
+    if !zen_net_is_up() {
+        bsp_uart_puts("Network interface is DOWN.\n");
+        return;
+    }
+    let arg: char* = &cmd[12];
+    let host: char[64];
+    if wifi_copy_token(arg, &host[0], 64) == 0 {
+        bsp_uart_puts("Usage: wss connect <host> [port] [path]\n");
+        return;
+    }
+    let port: u32 = 443;
+    let path: char[64]; path[0] = '/'; path[1] = '\0';
+    let p2: char* = wifi_skip_token(arg);
+    if p2[0] != '\0' {
+        let parsed: u32 = 0;
+        if wifi_parse_u32(p2, &parsed) && parsed > 0 && parsed <= 65535 {
+            port = parsed;
+            let p3: char* = wifi_skip_token(p2);
+            if p3[0] != '\0' {
+                let _l3: u32 = wifi_copy_token(p3, &path[0], 64);
+            }
+        } else {
+            let _l2: u32 = wifi_copy_token(p2, &path[0], 64);
+        }
+    }
+    let rc: i32 = zen_ws_connect_tls(&host[0], (u16)port, &path[0], 6000);
+    if rc == 0 {
+        bsp_uart_puts("[wss] Connected (TLS 1.3) to wss://");
+        bsp_uart_puts(&host[0]);
+        bsp_uart_putc(':');
+        bsp_uart_putdec(port);
+        bsp_uart_puts(&path[0]);
+        bsp_uart_puts(" (HTTP 101 verified, use 'ws send/recv/close')\n");
+    } else {
+        bsp_uart_puts("[wss] Connect failed (err=");
+        wifi_put_i32(rc);
+        bsp_uart_puts(")\n");
+    }
+}
+
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell
 @used
 fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if wifi_starts_with(cmd, "https") && (cmd[5] == '\0' || cmd[5] == ' ') {
+        cmd_https(cmd);
+        return true;
+    }
+    if wifi_starts_with(cmd, "mqtts") && (cmd[5] == '\0' || cmd[5] == ' ') {
+        cmd_mqtts(cmd);
+        return true;
+    }
+    if wifi_starts_with(cmd, "wss") && (cmd[3] == '\0' || cmd[3] == ' ') {
+        cmd_wss(cmd);
+        return true;
+    }
     if wifi_starts_with(cmd, "httpd") && (cmd[5] == '\0' || cmd[5] == ' ') {
         cmd_httpd(cmd);
         return true;

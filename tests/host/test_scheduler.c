@@ -12,6 +12,8 @@
 #include "zen_ws.h"
 #include "zen_mdns.h"
 #include "zen_httpd.h"
+#include "zen_tls_crypto.h"
+#include "zen_tls.h"
 
 static uint32_t g_test_led_toggles = 0;
 void bsp_uart_puts(const char *s) { (void)s; }
@@ -1504,6 +1506,325 @@ static void test_zen_httpd_and_ws_server(void) {
     printf("          TCP passive LISTEN/ACCEPT, /api/status, /api/led & /ws 101 verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 23: ZenTLS Phase 9a Crypto Vectors (SHA-256, HMAC, HKDF, X25519, AEAD)
+// -------------------------------------------------------------------------
+static void test_zen_tls_crypto_vectors(void) {
+    printf("[TEST 23] Verifying TLS 1.3 SHA-256, HMAC, HKDF, X25519 & ChaCha20-Poly1305...\n");
+
+    // 1. FIPS 180-4 SHA-256("abc")
+    uint8_t h[32];
+    static const uint8_t exp_sha256_abc[32] = {
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+    };
+    zen_sha256((const uint8_t *)"abc", 3, h);
+    assert(memcmp(h, exp_sha256_abc, 32) == 0);
+
+    // 2. RFC 4231 Test Case 2: HMAC-SHA256("Jefe", "what do ya want for nothing?")
+    static const uint8_t exp_hmac[32] = {
+        0x5b,0xdc,0xc1,0x46,0xbf,0x60,0x75,0x4e,0x6a,0x04,0x24,0x26,0x08,0x95,0x75,0xc7,
+        0x5a,0x00,0x3f,0x08,0x9d,0x27,0x39,0x83,0x9d,0xec,0x58,0xb9,0x64,0xec,0x38,0x43
+    };
+    zen_hmac_sha256((const uint8_t *)"Jefe", 4,
+                    (const uint8_t *)"what do ya want for nothing?", 28, h);
+    assert(memcmp(h, exp_hmac, 32) == 0);
+
+    // 3. RFC 5869 Test Case 1: HKDF-SHA256 Extract & Expand
+    uint8_t ikm[22], salt[13], info[10], prk[32], okm[42];
+    memset(ikm, 0x0b, sizeof(ikm));
+    for (size_t i = 0; i < 13; i++) salt[i] = (uint8_t)i;
+    for (size_t i = 0; i < 10; i++) info[i] = (uint8_t)(0xf0 + i);
+    static const uint8_t exp_okm[42] = {
+        0x3c,0xb2,0x5f,0x25,0xfa,0xac,0xd5,0x7a,0x90,0x43,0x4f,0x64,0xd0,0x36,0x2f,0x2a,
+        0x2d,0x2d,0x0a,0x90,0xcf,0x1a,0x5a,0x4c,0x5d,0xb0,0x2d,0x56,0xec,0xc4,0xc5,0xbf,
+        0x34,0x00,0x72,0x08,0xd5,0xb8,0x87,0x18,0x58,0x65
+    };
+    zen_hkdf_extract(salt, sizeof(salt), ikm, sizeof(ikm), prk);
+    zen_hkdf_expand(prk, info, sizeof(info), okm, sizeof(okm));
+    assert(memcmp(okm, exp_okm, 42) == 0);
+
+    // 4. RFC 7748 §6.1 X25519 Alice/Bob ECDHE vector
+    static const uint8_t alice_priv[32] = {
+        0x77,0x07,0x6d,0x0a,0x73,0x18,0xa5,0x7d,0x3c,0x16,0xc1,0x72,0x51,0xb2,0x66,0x45,
+        0xdf,0x4c,0x2f,0x87,0xeb,0xc0,0x99,0x2a,0xb1,0x77,0xfb,0xa5,0x1d,0xb9,0x2c,0x2a
+    };
+    static const uint8_t bob_priv[32] = {
+        0x5d,0xab,0x08,0x7e,0x62,0x4a,0x8a,0x4b,0x79,0xe1,0x7f,0x8b,0x83,0x80,0x0e,0xe6,
+        0x6f,0x3b,0xb1,0x29,0x26,0x18,0xb6,0xfd,0x1c,0x2f,0x8b,0x27,0xff,0x88,0xe0,0xeb
+    };
+    static const uint8_t exp_alice_pub[32] = {
+        0x85,0x20,0xf0,0x09,0x89,0x30,0xa7,0x54,0x74,0x8b,0x7d,0xdc,0xb4,0x3e,0xf7,0x5a,
+        0x0d,0xbf,0x3a,0x0d,0x26,0x38,0x1a,0xf4,0xeb,0xa4,0xa9,0x8e,0xaa,0x9b,0x4e,0x6a
+    };
+    static const uint8_t exp_shared[32] = {
+        0x4a,0x5d,0x9d,0x5b,0xa4,0xce,0x2d,0xe1,0x72,0x8e,0x3b,0xf4,0x80,0x35,0x0f,0x25,
+        0xe0,0x7e,0x21,0xc9,0x47,0xd1,0x9e,0x33,0x76,0xf0,0x9b,0x3c,0x1e,0x16,0x17,0x42
+    };
+    uint8_t a_pub[32], b_pub[32], s1[32], s2[32];
+    zen_x25519_base(a_pub, alice_priv);
+    zen_x25519_base(b_pub, bob_priv);
+    assert(memcmp(a_pub, exp_alice_pub, 32) == 0);
+    zen_x25519(s1, alice_priv, b_pub);
+    zen_x25519(s2, bob_priv, a_pub);
+    assert(memcmp(s1, exp_shared, 32) == 0 && memcmp(s2, exp_shared, 32) == 0);
+
+    // 5. RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD sunscreen test vector
+    static const uint8_t cc_key[32] = {
+        0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+        0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f
+    };
+    static const uint8_t cc_nonce[12] = {
+        0x07,0x00,0x00,0x00,0x40,0x41,0x42,0x43,0x44,0x45,0x46,0x47
+    };
+    static const uint8_t cc_aad[12] = {
+        0x50,0x51,0x52,0x53,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7
+    };
+    const char *pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    static const uint8_t exp_tag[16] = {
+        0x1a,0xe1,0x0b,0x59,0x4f,0x09,0xe2,0x6a,0x7e,0x90,0x2e,0xcb,0xd0,0x60,0x06,0x91
+    };
+    uint8_t ct[128], dec[128], tag[16];
+    size_t pt_len = strlen(pt);
+    zen_chacha20_poly1305_seal(cc_key, cc_nonce, cc_aad, sizeof(cc_aad),
+                               (const uint8_t *)pt, pt_len, ct, tag);
+    assert(memcmp(tag, exp_tag, 16) == 0);
+    assert(zen_chacha20_poly1305_open(cc_key, cc_nonce, cc_aad, sizeof(cc_aad),
+                                      ct, pt_len, tag, dec));
+    assert(memcmp(dec, pt, pt_len) == 0);
+    tag[0] ^= 0x01;
+    assert(!zen_chacha20_poly1305_open(cc_key, cc_nonce, cc_aad, sizeof(cc_aad),
+                                       ct, pt_len, tag, dec));
+
+    printf("          FIPS 180-4, RFC 4231, RFC 5869, RFC 7748 & RFC 8439 vectors verified. [PASS]\n");
+}
+
+// -------------------------------------------------------------------------
+// Test 24: ZenTLS Phase 9b (Full RFC 8446 TLS 1.3 1-RTT Handshake & HTTPS)
+// -------------------------------------------------------------------------
+static uint32_t g_tls_srv_seq = 0x80000001U;
+static int      g_tls_srv_stage = 0; // 0=expect CH, 1=expect CFin, 2=app data
+static uint8_t  g_tls_srv_rx_key[32], g_tls_srv_rx_iv[12];
+static uint8_t  g_tls_srv_tx_key[32], g_tls_srv_tx_iv[12];
+static uint64_t g_tls_srv_rx_seq = 0, g_tls_srv_tx_seq = 0;
+static uint8_t  g_tls_srv_c_app_key[32], g_tls_srv_c_app_iv[12];
+static uint8_t  g_tls_srv_s_app_key[32], g_tls_srv_s_app_iv[12];
+
+static void tls_test_nonce(const uint8_t iv[12], uint64_t seq, uint8_t out[12]) {
+    memcpy(out, iv, 12);
+    for (int i = 0; i < 8; i++) {
+        out[11 - i] ^= (uint8_t)((seq >> (i * 8)) & 0xFFU);
+    }
+}
+
+static size_t tls_test_build_enc_rec(uint8_t *out, const uint8_t key[32], const uint8_t iv[12],
+                                     uint64_t *seq, uint8_t inner_type,
+                                     const uint8_t *pt, size_t pt_len) {
+    size_t inner_len = pt_len + 1;
+    size_t rec_len   = inner_len + 16;
+    out[0] = 23; out[1] = 0x03; out[2] = 0x03;
+    out[3] = (uint8_t)(rec_len >> 8); out[4] = (uint8_t)(rec_len & 0xFFU);
+    memcpy(out + 5, pt, pt_len);
+    out[5 + pt_len] = inner_type;
+    uint8_t nonce[12];
+    tls_test_nonce(iv, (*seq)++, nonce);
+    zen_chacha20_poly1305_seal(key, nonce, out, 5, out + 5, inner_len, out + 5, out + 5 + inner_len);
+    return 5 + rec_len;
+}
+
+static int32_t mock_tls13_server_tx(const uint8_t *frame, uint16_t len) {
+    mock_eth_tx(frame, len);
+    if (len < 14 + 20 + 20 || frame[12] != 0x08 || frame[13] != 0x00 || frame[23] != 6) {
+        return 0;
+    }
+    const uint8_t *tcp = frame + 34;
+    uint16_t cli_port = (uint16_t)((tcp[0] << 8) | tcp[1]);
+    uint16_t srv_port = (uint16_t)((tcp[2] << 8) | tcp[3]);
+    uint32_t cli_seq  = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) |
+                        ((uint32_t)tcp[6] << 8)  | tcp[7];
+    uint8_t  flags    = tcp[13];
+    size_t   hdr_len  = (size_t)((tcp[12] >> 4) & 0x0FU) * 4U;
+    size_t   ip_len   = (size_t)((frame[16] << 8) | frame[17]);
+    size_t   dlen     = (ip_len > 20U + hdr_len) ? (ip_len - 20U - hdr_len) : 0U;
+
+    static const uint8_t sta_mac[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+
+    if ((flags & 0x02U) && !(flags & 0x10U)) {
+        g_tls_srv_seq = 0x80000001U;
+        g_tls_srv_stage = 0;
+        g_tls_srv_rx_seq = 0;
+        g_tls_srv_tx_seq = 0;
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, 0x80000000U, cli_seq + 1U, 0x12U, NULL, 0);
+        return 0;
+    }
+    if (dlen == 0) {
+        return 0;
+    }
+
+    const uint8_t *data = tcp + hdr_len;
+    if (g_tls_srv_stage == 0 && data[0] == 22 && data[5] == 1) {
+        // Parse client X25519 pubkey from end of ClientHello (last 32 bytes)
+        size_t ch_len = (size_t)((data[3] << 8) | data[4]);
+        const uint8_t *cli_pub = data + 5 + ch_len - 32;
+
+        static const uint8_t srv_priv[32] = {
+            0x5d,0xab,0x08,0x7e,0x62,0x4a,0x8a,0x4b,0x79,0xe1,0x7f,0x8b,0x83,0x80,0x0e,0xe6,
+            0x6f,0x3b,0xb1,0x29,0x26,0x18,0xb6,0xfd,0x1c,0x2f,0x8b,0x27,0xff,0x88,0xe0,0xeb
+        };
+        uint8_t srv_pub[32], shared[32];
+        zen_x25519_base(srv_pub, srv_priv);
+        zen_x25519(shared, srv_priv, cli_pub);
+
+        // Build ServerHello (86B hs body + 4B hs hdr = 90B)
+        uint8_t sh[128];
+        memset(sh, 0, sizeof(sh));
+        size_t p = 0;
+        sh[p++] = 22; sh[p++] = 0x03; sh[p++] = 0x03; sh[p++] = 0; sh[p++] = 90;
+        sh[p++] = 2;  sh[p++] = 0; sh[p++] = 0; sh[p++] = 86;
+        sh[p++] = 0x03; sh[p++] = 0x03;
+        p += 32; // server random
+        sh[p++] = 0; // empty session id
+        sh[p++] = 0x13; sh[p++] = 0x03; // TLS_CHACHA20_POLY1305_SHA256
+        sh[p++] = 0x00;
+        sh[p++] = 0x00; sh[p++] = 46; // extensions len
+        // supported_versions (0x002B) = 0x0304
+        sh[p++] = 0x00; sh[p++] = 0x2B; sh[p++] = 0x00; sh[p++] = 0x02; sh[p++] = 0x03; sh[p++] = 0x04;
+        // key_share (0x0033) = x25519 + 32B pub
+        sh[p++] = 0x00; sh[p++] = 0x33; sh[p++] = 0x00; sh[p++] = 36;
+        sh[p++] = 0x00; sh[p++] = 0x1D; sh[p++] = 0x00; sh[p++] = 32;
+        memcpy(sh + p, srv_pub, 32); p += 32;
+
+        // Compute TLS 1.3 key schedule
+        zen_sha256_ctx_t th;
+        zen_sha256_init(&th);
+        zen_sha256_update(&th, data + 5, ch_len);
+        zen_sha256_update(&th, sh + 5, 90);
+        zen_sha256_ctx_t snap = th;
+        uint8_t th_sh[32], empty_h[32], zeros[32] = {0};
+        zen_sha256_final(&snap, th_sh);
+        zen_sha256(NULL, 0, empty_h);
+
+        uint8_t early[32], d_early[32], hs_sec[32], c_hs[32], s_hs[32];
+        zen_hkdf_extract(NULL, 0, zeros, 32, early);
+        zen_tls13_hkdf_expand_label(early, "derived", empty_h, 32, d_early, 32);
+        zen_hkdf_extract(d_early, 32, shared, 32, hs_sec);
+        zen_tls13_hkdf_expand_label(hs_sec, "c hs traffic", th_sh, 32, c_hs, 32);
+        zen_tls13_hkdf_expand_label(hs_sec, "s hs traffic", th_sh, 32, s_hs, 32);
+        zen_tls13_hkdf_expand_label(c_hs, "key", NULL, 0, g_tls_srv_rx_key, 32);
+        zen_tls13_hkdf_expand_label(c_hs, "iv",  NULL, 0, g_tls_srv_rx_iv,  12);
+        zen_tls13_hkdf_expand_label(s_hs, "key", NULL, 0, g_tls_srv_tx_key, 32);
+        zen_tls13_hkdf_expand_label(s_hs, "iv",  NULL, 0, g_tls_srv_tx_iv,  12);
+
+        // EncryptedExtensions (empty: 08 00 00 02 00 00) + Server Finished (14 00 00 20 + HMAC)
+        uint8_t hs_flight[42];
+        hs_flight[0] = 8; hs_flight[1] = 0; hs_flight[2] = 0; hs_flight[3] = 2;
+        hs_flight[4] = 0; hs_flight[5] = 0;
+        zen_sha256_update(&th, hs_flight, 6);
+        snap = th;
+        uint8_t th_ee[32], s_fin_key[32];
+        zen_sha256_final(&snap, th_ee);
+        zen_tls13_hkdf_expand_label(s_hs, "finished", NULL, 0, s_fin_key, 32);
+        hs_flight[6] = 20; hs_flight[7] = 0; hs_flight[8] = 0; hs_flight[9] = 32;
+        zen_hmac_sha256(s_fin_key, 32, th_ee, 32, hs_flight + 10);
+        zen_sha256_update(&th, hs_flight + 6, 36);
+
+        // Precompute application traffic keys
+        snap = th;
+        uint8_t th_sfin[32], d_hs[32], master[32], c_app[32], s_app[32];
+        zen_sha256_final(&snap, th_sfin);
+        zen_tls13_hkdf_expand_label(hs_sec, "derived", empty_h, 32, d_hs, 32);
+        zen_hkdf_extract(d_hs, 32, zeros, 32, master);
+        zen_tls13_hkdf_expand_label(master, "c ap traffic", th_sfin, 32, c_app, 32);
+        zen_tls13_hkdf_expand_label(master, "s ap traffic", th_sfin, 32, s_app, 32);
+        zen_tls13_hkdf_expand_label(c_app, "key", NULL, 0, g_tls_srv_c_app_key, 32);
+        zen_tls13_hkdf_expand_label(c_app, "iv",  NULL, 0, g_tls_srv_c_app_iv,  12);
+        zen_tls13_hkdf_expand_label(s_app, "key", NULL, 0, g_tls_srv_s_app_key, 32);
+        zen_tls13_hkdf_expand_label(s_app, "iv",  NULL, 0, g_tls_srv_s_app_iv,  12);
+
+        // Send ServerHello + encrypted flight in one TCP segment
+        uint8_t wire[256];
+        memcpy(wire, sh, p);
+        size_t enc_len = tls_test_build_enc_rec(wire + p, g_tls_srv_tx_key, g_tls_srv_tx_iv,
+                                                &g_tls_srv_tx_seq, 22, hs_flight, 42);
+        g_tls_srv_stage = 1;
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_tls_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x18U, wire, (uint16_t)(p + enc_len));
+        g_tls_srv_seq += (uint32_t)(p + enc_len);
+    } else if (g_tls_srv_stage == 1) {
+        // ACK CCS or encrypted Client Finished
+        if (data[0] == 23) {
+            g_tls_srv_stage = 2;
+            memcpy(g_tls_srv_rx_key, g_tls_srv_c_app_key, 32);
+            memcpy(g_tls_srv_rx_iv,  g_tls_srv_c_app_iv,  12);
+            memcpy(g_tls_srv_tx_key, g_tls_srv_s_app_key, 32);
+            memcpy(g_tls_srv_tx_iv,  g_tls_srv_s_app_iv,  12);
+            g_tls_srv_rx_seq = 0;
+            g_tls_srv_tx_seq = 0;
+        }
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_tls_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x10U, NULL, 0);
+    } else if (g_tls_srv_stage == 2 && data[0] == 23) {
+        // Decrypt client HTTPS GET request, then reply with encrypted HTTP 200 + close_notify!
+        size_t rlen = (size_t)((data[3] << 8) | data[4]);
+        uint8_t pt[256], nonce[12];
+        tls_test_nonce(g_tls_srv_rx_iv, g_tls_srv_rx_seq++, nonce);
+        assert(zen_chacha20_poly1305_open(g_tls_srv_rx_key, nonce, data, 5,
+                                          data + 5, rlen - 16, data + 5 + rlen - 16, pt));
+        assert(memcmp(pt, "GET / HTTP/1.1", 14) == 0);
+
+        const char *http_resp = "HTTP/1.1 200 OK\r\n\r\nZenTLS-1.3";
+        uint8_t wire[192];
+        size_t n1 = tls_test_build_enc_rec(wire, g_tls_srv_tx_key, g_tls_srv_tx_iv,
+                                           &g_tls_srv_tx_seq, 23,
+                                           (const uint8_t *)http_resp, strlen(http_resp));
+        uint8_t cn[2] = { 1, 0 };
+        size_t n2 = tls_test_build_enc_rec(wire + n1, g_tls_srv_tx_key, g_tls_srv_tx_iv,
+                                           &g_tls_srv_tx_seq, 21, cn, 2);
+        g_tls_srv_stage = 3;
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_tls_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x18U, wire, (uint16_t)(n1 + n2));
+        g_tls_srv_seq += (uint32_t)(n1 + n2);
+    } else {
+        inject_mock_tcp(gw_mac, sta_mac, 0xC0A80101U, 0xC0A8018EU,
+                        srv_port, cli_port, g_tls_srv_seq, cli_seq + (uint32_t)dlen,
+                        0x10U, NULL, 0);
+    }
+    return 0;
+}
+
+static void test_zen_tls13_handshake_and_https(void) {
+    printf("[TEST 24] Verifying RFC 8446 TLS 1.3 1-RTT handshake & HTTPS GET...\n");
+    static const uint8_t sta_mac[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+
+    zen_net_init(sta_mac, (void *)mock_tls13_server_tx);
+    zen_net_set_static(0xC0A8018EU, 0xFFFFFF00U, 0xC0A80101U, 0xC0A80101U);
+    zen_net_set_link(true);
+
+    uint8_t arp_rep[42];
+    memset(arp_rep, 0, sizeof(arp_rep));
+    memcpy(arp_rep + 0, sta_mac, 6);
+    memcpy(arp_rep + 6, gw_mac, 6);
+    arp_rep[12] = 0x08; arp_rep[13] = 0x06;
+    arp_rep[15] = 1; arp_rep[16] = 0x08; arp_rep[18] = 6; arp_rep[19] = 4; arp_rep[21] = 2;
+    memcpy(arp_rep + 22, gw_mac, 6);
+    arp_rep[28] = 192; arp_rep[29] = 168; arp_rep[30] = 1; arp_rep[31] = 1;
+    zen_net_rx_frame(arp_rep, sizeof(arp_rep));
+
+    uint8_t out[128];
+    int32_t n = zen_https_get("192.168.1.1", 443, "/", out, sizeof(out), 200);
+    assert(n == (int32_t)strlen("HTTP/1.1 200 OK\r\n\r\nZenTLS-1.3"));
+    assert(strcmp((char *)out, "HTTP/1.1 200 OK\r\n\r\nZenTLS-1.3") == 0);
+    assert(!zen_tls_is_connected());
+
+    printf("          TLS 1.3 X25519 + ChaCha20-Poly1305 handshake & HTTPS GET verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -1531,9 +1852,11 @@ int main(void) {
     test_zen_ws_rfc6455();
     test_zen_mdns_rfc6762();
     test_zen_httpd_and_ws_server();
+    test_zen_tls_crypto_vectors();
+    test_zen_tls13_handshake_and_https();
 
     printf("====================================================\n");
-    printf("  ALL 22 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 24 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }

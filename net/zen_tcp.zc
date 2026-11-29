@@ -15,7 +15,7 @@ extern fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
 // Constants
 def TCP_IP_PROTO: u8        = 6;
 def TCP_MAX_SOCKETS: u32    = 4;
-def TCP_RX_RING_CAP: usize  = 2048;
+def TCP_RX_RING_CAP: usize  = 8192;
 def TCP_TX_SEG_MAX: usize   = 512;
 
 def TCP_STATE_CLOSED: u32      = 0;
@@ -48,7 +48,7 @@ struct TcpSocket {
     rx_head: usize;
     rx_tail: usize;
     rx_count: usize;
-    rx_buf: u8[2048];
+    rx_buf: u8[8192];
     // Retransmit state for current unacked segment
     rtx_active: bool;
     rtx_flags: u8;
@@ -572,6 +572,7 @@ fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32 {
     }
 
     let flags: u32 = rtos::rtos_irq_save();
+    let old_avail: usize = TCP_RX_RING_CAP - g_tcp_socks[s].rx_count;
     let take: usize = g_tcp_socks[s].rx_count;
     if take > (usize)cap {
         take = (usize)cap;
@@ -583,7 +584,17 @@ fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32 {
         k = k + 1;
     }
     g_tcp_socks[s].rx_count = g_tcp_socks[s].rx_count - take;
+    let new_avail: usize = TCP_RX_RING_CAP - g_tcp_socks[s].rx_count;
     rtos::rtos_irq_restore(flags);
+
+    // Send TCP Window Update ACK when RX window reopens past MSS (1360 B)
+    if g_tcp_socks[s].state == TCP_STATE_ESTABLISHED && old_avail < 1360 && new_avail >= 1360 {
+        let _rc: i32 = tcp_send_segment(
+            g_tcp_socks[s].remote_ip, g_tcp_socks[s].local_port, g_tcp_socks[s].remote_port,
+            g_tcp_socks[s].snd_nxt, g_tcp_socks[s].rcv_nxt,
+            TCP_FLAG_ACK, (u16)new_avail, (u8*)0, (u16)0
+        );
+    }
     return (i32)take;
 }
 
