@@ -157,6 +157,22 @@ extern fn ble_drv_get_version() -> char*;
 extern fn ble_drv_evt_count() -> u32;
 extern fn ble_drv_acl_count() -> u32;
 
+// ZenBLE Phase B2 Pure Zen-C HCI + GAP API (ble/zen_ble.zc)
+extern fn zen_ble_init() -> i32;
+extern fn zen_ble_scan_start() -> i32;
+extern fn zen_ble_scan_stop() -> i32;
+extern fn zen_ble_scan_count() -> u32;
+extern fn zen_ble_scan_get_entry(idx: u32, out_addr: u8*, out_type: u8*,
+                                 out_rssi: i8*, out_name: char*, name_cap: usize) -> bool;
+extern fn zen_ble_adv_start(dev_name: char*) -> i32;
+extern fn zen_ble_adv_stop() -> i32;
+extern fn zen_ble_is_advertising() -> bool;
+extern fn zen_ble_get_adv_name() -> char*;
+extern fn zen_ble_is_connected() -> bool;
+extern fn zen_ble_get_conn_handle() -> u16;
+extern fn zen_ble_get_peer_addr(out_addr: u8*);
+extern fn zen_ble_get_peer_addr_type() -> u8;
+
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
 
@@ -1714,14 +1730,14 @@ fn cmd_wss(cmd: char*) {
 fn cmd_ble(cmd: char*) {
     if wifi_starts_with(cmd, "ble init") {
         bsp_uart_puts("[ble] Booting ESP32-C6 BLE 5.3 Controller (VHCI)...\n");
-        let rc: i32 = ble_drv_init();
+        let rc: i32 = zen_ble_init();
         if rc != 0 {
             bsp_uart_puts("[ble] Init failed (err=");
             wifi_put_i32(rc);
             bsp_uart_puts(")\n");
             return;
         }
-        bsp_uart_puts("[ble] Controller READY (HCI Reset OK, ver=");
+        bsp_uart_puts("[ble] Controller READY (HCI Reset + LE Event Mask OK, ver=");
         bsp_uart_puts(ble_drv_get_version());
         bsp_uart_puts(")\n");
         let mac: u8[6];
@@ -1747,6 +1763,100 @@ fn cmd_ble(cmd: char*) {
         }
         return;
     }
+    if wifi_starts_with(cmd, "ble scan") {
+        if !ble_drv_is_inited() {
+            bsp_uart_puts("[ble] Controller not initialized (run 'ble init' first).\n");
+            return;
+        }
+        let sec: u32 = 5;
+        if cmd[8] == ' ' {
+            let parsed: u32 = 0;
+            if wifi_parse_u32(&cmd[9], &parsed) && parsed > 0 && parsed <= 30 {
+                sec = parsed;
+            }
+        }
+        bsp_uart_puts("[ble] Active BLE scan for ");
+        bsp_uart_putdec(sec);
+        bsp_uart_puts("s...\n");
+        let rc: i32 = zen_ble_scan_start();
+        if rc != 0 {
+            bsp_uart_puts("[ble] Scan start failed (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(")\n");
+            return;
+        }
+        rtos::rtos_delay(sec * 1000);
+        let _stop_rc: i32 = zen_ble_scan_stop();
+        let cnt: u32 = zen_ble_scan_count();
+        bsp_uart_puts("[ble] Found ");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts(" device(s):\n");
+        let i: u32 = 0;
+        while i < cnt {
+            let addr: u8[6];
+            let atype: u8 = 0;
+            let rssi: i8 = 0;
+            let name: char[32];
+            if zen_ble_scan_get_entry(i, &addr[0], &atype, &rssi, &name[0], 32) {
+                bsp_uart_puts("  ");
+                wifi_put_mac_raw(&addr[0]);
+                if atype == 0 {
+                    bsp_uart_puts(" (public)  RSSI=");
+                } else {
+                    bsp_uart_puts(" (random)  RSSI=");
+                }
+                wifi_put_i32((i32)rssi);
+                bsp_uart_puts(" dBm  ");
+                if name[0] != '\0' {
+                    bsp_uart_puts(&name[0]);
+                } else {
+                    bsp_uart_puts("<unnamed>");
+                }
+                bsp_uart_puts("\n");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ble adv") {
+        if !ble_drv_is_inited() {
+            bsp_uart_puts("[ble] Controller not initialized (run 'ble init' first).\n");
+            return;
+        }
+        if wifi_starts_with(cmd, "ble adv off") {
+            let rc: i32 = zen_ble_adv_stop();
+            if rc == 0 {
+                bsp_uart_puts("[ble] Advertising STOPPED.\n");
+            } else {
+                bsp_uart_puts("[ble] Adv stop failed (err=");
+                wifi_put_i32(rc);
+                bsp_uart_puts(")\n");
+            }
+            return;
+        }
+        if wifi_starts_with(cmd, "ble adv on") || cmd[7] == '\0' {
+            let name_buf: char[28];
+            let dev_name: char* = "ZenRTOS-C6";
+            if wifi_starts_with(cmd, "ble adv on ") && cmd[11] != '\0' {
+                if wifi_copy_token(&cmd[11], &name_buf[0], 28) > 0 {
+                    dev_name = &name_buf[0];
+                }
+            }
+            let rc: i32 = zen_ble_adv_start(dev_name);
+            if rc == 0 {
+                bsp_uart_puts("[ble] Advertising as '");
+                bsp_uart_puts(zen_ble_get_adv_name());
+                bsp_uart_puts("' (ADV_IND connectable, 100ms interval)\n");
+            } else {
+                bsp_uart_puts("[ble] Adv start failed (err=");
+                wifi_put_i32(rc);
+                bsp_uart_puts(")\n");
+            }
+            return;
+        }
+        bsp_uart_puts("Usage: ble adv [on [name] | off]\n");
+        return;
+    }
     if wifi_starts_with(cmd, "ble status") || cmd[3] == '\0' {
         if !ble_drv_is_inited() {
             bsp_uart_puts("[ble] Controller IDLE (run 'ble init').\n");
@@ -1754,6 +1864,26 @@ fn cmd_ble(cmd: char*) {
         }
         bsp_uart_puts("[ble] State   : ENABLED (BLE 5.3 VHCI)\n[ble] Version : ");
         bsp_uart_puts(ble_drv_get_version());
+        bsp_uart_puts("\n[ble] GAP Adv : ");
+        if zen_ble_is_advertising() {
+            bsp_uart_puts("ON ('");
+            bsp_uart_puts(zen_ble_get_adv_name());
+            bsp_uart_puts("')");
+        } else {
+            bsp_uart_puts("OFF");
+        }
+        bsp_uart_puts("\n[ble] GAP Link: ");
+        if zen_ble_is_connected() {
+            let peer: u8[6];
+            zen_ble_get_peer_addr(&peer[0]);
+            bsp_uart_puts("CONNECTED (handle=");
+            bsp_uart_putdec((u32)zen_ble_get_conn_handle());
+            bsp_uart_puts(", peer=");
+            wifi_put_mac_raw(&peer[0]);
+            bsp_uart_puts(")");
+        } else {
+            bsp_uart_puts("DISCONNECTED");
+        }
         bsp_uart_puts("\n[ble] HCI     : ");
         bsp_uart_putdec(ble_drv_evt_count());
         bsp_uart_puts(" evt rx | ");
@@ -1763,7 +1893,7 @@ fn cmd_ble(cmd: char*) {
         bsp_uart_puts(" B free\n");
         return;
     }
-    bsp_uart_puts("Usage: ble [init | mac | status]\n");
+    bsp_uart_puts("Usage: ble [init | mac | scan [sec] | adv [on [name] | off] | status]\n");
 }
 
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell

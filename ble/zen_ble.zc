@@ -1,0 +1,448 @@
+// ZenBLE: Freestanding BLE 5.3 Host Stack (HCI + GAP Scanner & Advertiser) in Zen-C
+// Runs directly atop ESP32-C6 VHCI (bsp/esp32c6/ble_osi.c) with 100% static
+// memory and zero external BLE host middleware.
+
+// Lower-layer VHCI driver hooks (implemented in ble_osi.c or host test mocks)
+extern fn ble_drv_init() -> i32;
+extern fn ble_drv_set_evt_cb(cb: void*);
+extern fn ble_drv_hci_cmd_sync(opcode: u16, params: u8*, plen: u8,
+                               rsp_out: u8*, rsp_cap: u8, timeout_ms: u32) -> i32;
+extern fn bsp_uart_puts(s: char*);
+
+// HCI Opcodes (unique BLE_ prefix across Zen-C translation units)
+def BLE_HCI_SET_EVT_MASK: u16        = 0x0C01;
+def BLE_HCI_LE_SET_EVT_MASK: u16     = 0x2001;
+def BLE_HCI_LE_SET_ADV_PARAMS: u16   = 0x2006;
+def BLE_HCI_LE_SET_ADV_DATA: u16     = 0x2008;
+def BLE_HCI_LE_SET_SCAN_RSP: u16     = 0x2009;
+def BLE_HCI_LE_SET_ADV_EN: u16       = 0x200A;
+def BLE_HCI_LE_SET_SCAN_PARAMS: u16  = 0x200B;
+def BLE_HCI_LE_SET_SCAN_EN: u16      = 0x200C;
+
+def BLE_EVT_DISCONN_COMPLETE: u8     = 0x05;
+def BLE_EVT_LE_META: u8              = 0x3E;
+def BLE_LE_SUB_CONN_COMPLETE: u8     = 0x01;
+def BLE_LE_SUB_ADV_REPORT: u8        = 0x02;
+
+def BLE_SCAN_MAX: u32                = 16;
+
+struct BleScanEntry {
+    valid: bool;
+    addr_type: u8;
+    addr: u8[6];
+    rssi: i8;
+    name: char[32];
+}
+
+// Static ZenBLE host state
+let g_ble_host_ready: bool    = false;
+let g_ble_scanning: bool      = false;
+let g_ble_adv_active: bool    = false;
+let g_ble_adv_wanted: bool    = false;
+let g_ble_connected: bool     = false;
+let g_ble_conn_handle: u16    = 0xFFFF;
+let g_ble_peer_type: u8       = 0;
+let g_ble_peer_addr: u8[6];
+let g_ble_adv_name: char[28];
+
+let g_ble_scan_cnt: u32       = 0;
+let g_ble_scan_tbl: BleScanEntry[16];
+
+fn ble_hci_simple(opcode: u16, params: u8*, plen: u8) -> i32 {
+    let rsp: u8[16];
+    let n: i32 = ble_drv_hci_cmd_sync(opcode, params, plen, &rsp[0], (u8)16, 1000);
+    if n < 6 {
+        return -1;
+    }
+    if rsp[5] != (u8)0 {
+        return -10 - (i32)rsp[5];
+    }
+    return 0;
+}
+
+fn ble_addr_eq(a: u8*, b: u8*) -> bool {
+    let i: usize = 0;
+    while i < 6 {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ble_copy_name(dst: char*, cap: usize, src: char*) {
+    if dst == (char*)0 || cap == 0 {
+        return;
+    }
+    let i: usize = 0;
+    if src != (char*)0 {
+        while src[i] != '\0' && i + 1 < cap {
+            dst[i] = src[i];
+            i = i + 1;
+        }
+    }
+    dst[i] = '\0';
+}
+
+// Parse Complete (0x09) or Shortened (0x08) Local Name from BLE Advertising Data
+@used
+fn zen_ble_parse_ad_name(ad: u8*, ad_len: usize, out_name: char*, cap: usize) -> bool {
+    if ad == (u8*)0 || out_name == (char*)0 || cap == 0 {
+        return false;
+    }
+    out_name[0] = '\0';
+    let pos: usize = 0;
+    while pos < ad_len {
+        let flen: usize = (usize)ad[pos];
+        if flen == 0 || pos + 1 + flen > ad_len {
+            break;
+        }
+        let ftype: u8 = ad[pos + 1];
+        if (ftype == (u8)0x09 || ftype == (u8)0x08) && flen > 1 {
+            let nlen: usize = flen - 1;
+            if nlen >= cap {
+                nlen = cap - 1;
+            }
+            let i: usize = 0;
+            while i < nlen {
+                let ch: u8 = ad[pos + 2 + i];
+                if ch >= (u8)32 && ch <= (u8)126 {
+                    out_name[i] = (char)ch;
+                } else {
+                    out_name[i] = '?';
+                }
+                i = i + 1;
+            }
+            out_name[nlen] = '\0';
+            return true;
+        }
+        pos = pos + 1 + flen;
+    }
+    return false;
+}
+
+fn ble_record_scan_result(addr_msb: u8*, addr_type: u8, rssi: i8, ad: u8*, ad_len: usize) {
+    let parsed_name: char[32];
+    let has_name: bool = zen_ble_parse_ad_name(ad, ad_len, &parsed_name[0], 32);
+
+    // Update existing entry if MAC already seen
+    let i: u32 = 0;
+    while i < g_ble_scan_cnt {
+        if g_ble_scan_tbl[i].valid && ble_addr_eq(&g_ble_scan_tbl[i].addr[0], addr_msb) {
+            g_ble_scan_tbl[i].rssi = rssi;
+            if has_name && g_ble_scan_tbl[i].name[0] == '\0' {
+                ble_copy_name(&g_ble_scan_tbl[i].name[0], 32, &parsed_name[0]);
+            }
+            return;
+        }
+        i = i + 1;
+    }
+
+    // Insert new entry if table has space
+    if g_ble_scan_cnt < BLE_SCAN_MAX {
+        let idx: u32 = g_ble_scan_cnt;
+        g_ble_scan_tbl[idx].valid     = true;
+        g_ble_scan_tbl[idx].addr_type = addr_type;
+        g_ble_scan_tbl[idx].rssi      = rssi;
+        let k: usize = 0;
+        while k < 6 {
+            g_ble_scan_tbl[idx].addr[k] = addr_msb[k];
+            k = k + 1;
+        }
+        if has_name {
+            ble_copy_name(&g_ble_scan_tbl[idx].name[0], 32, &parsed_name[0]);
+        } else {
+            g_ble_scan_tbl[idx].name[0] = '\0';
+        }
+        g_ble_scan_cnt = g_ble_scan_cnt + 1;
+    }
+}
+
+fn ble_handle_adv_report(ev: u8*, len: usize) {
+    if len < 4 {
+        return;
+    }
+    let num_reports: u8 = ev[3];
+    let pos: usize = 4;
+    let r: u8 = 0;
+    while r < num_reports && pos + 10 <= len {
+        // [event_type(1), addr_type(1), addr_le(6), data_len(1), data(data_len), rssi(1)]
+        let addr_type: u8 = ev[pos + 1];
+        let addr_msb: u8[6];
+        addr_msb[0] = ev[pos + 7];
+        addr_msb[1] = ev[pos + 6];
+        addr_msb[2] = ev[pos + 5];
+        addr_msb[3] = ev[pos + 4];
+        addr_msb[4] = ev[pos + 3];
+        addr_msb[5] = ev[pos + 2];
+        let dlen: usize = (usize)ev[pos + 8];
+        if pos + 9 + dlen + 1 > len {
+            break;
+        }
+        let rssi: i8 = (i8)ev[pos + 9 + dlen];
+        if g_ble_scanning {
+            ble_record_scan_result(&addr_msb[0], addr_type, rssi, &ev[pos + 9], dlen);
+        }
+        pos = pos + 9 + dlen + 1;
+        r = r + (u8)1;
+    }
+}
+
+// Async HCI Event dispatcher (invoked by ble_osi.c or unit test)
+@used
+fn zen_ble_rx_hci_evt(ev: u8*, len: u16) {
+    if ev == (u8*)0 || len < 2 {
+        return;
+    }
+    let evt_code: u8 = ev[0];
+
+    if evt_code == BLE_EVT_LE_META && len >= 3 {
+        let sub: u8 = ev[2];
+        if sub == BLE_LE_SUB_ADV_REPORT {
+            ble_handle_adv_report(ev, (usize)len);
+        } else if sub == BLE_LE_SUB_CONN_COMPLETE && len >= 14 {
+            // [evt(0), plen(1), sub(2), status(3), handle_lo(4), handle_hi(5), role(6), ptype(7), paddr_le(8..13)]
+            if ev[3] == (u8)0 {
+                g_ble_conn_handle = (u16)ev[4] | ((u16)ev[5] << 8);
+                g_ble_peer_type   = ev[7];
+                g_ble_peer_addr[0] = ev[13];
+                g_ble_peer_addr[1] = ev[12];
+                g_ble_peer_addr[2] = ev[11];
+                g_ble_peer_addr[3] = ev[10];
+                g_ble_peer_addr[4] = ev[9];
+                g_ble_peer_addr[5] = ev[8];
+                g_ble_connected  = true;
+                g_ble_adv_active = false;
+                bsp_uart_puts("\n[ble] Peer connected!\n");
+            }
+        }
+    } else if evt_code == BLE_EVT_DISCONN_COMPLETE && len >= 6 {
+        // [evt(0), plen(1), status(2), handle_lo(3), handle_hi(4), reason(5)]
+        if ev[2] == (u8)0 {
+            g_ble_connected   = false;
+            g_ble_conn_handle = (u16)0xFFFF;
+            bsp_uart_puts("\n[ble] Peer disconnected.\n");
+        }
+    }
+}
+
+// ===========================================================================
+// Public ZenBLE Host API
+// ===========================================================================
+
+@used
+fn zen_ble_init() -> i32 {
+    if g_ble_host_ready {
+        return 0;
+    }
+    let rc: i32 = ble_drv_init();
+    if rc != 0 {
+        return rc;
+    }
+    ble_drv_set_evt_cb((void*)zen_ble_rx_hci_evt);
+
+    // Enable Disconnection Complete + LE Meta Event in HCI Event Mask (0x0C01)
+    let emask: u8[8];
+    emask[0] = (u8)0xFF; emask[1] = (u8)0xFF; emask[2] = (u8)0xFB; emask[3] = (u8)0xFF;
+    emask[4] = (u8)0x07; emask[5] = (u8)0xF8; emask[6] = (u8)0xBF; emask[7] = (u8)0x3D;
+    let _r1: i32 = ble_hci_simple(BLE_HCI_SET_EVT_MASK, &emask[0], (u8)8);
+
+    // Enable LE Connection Complete + Advertising Report + Conn Update in LE Event Mask (0x2001)
+    let lmask: u8[8];
+    lmask[0] = (u8)0x1F; lmask[1] = (u8)0x00; lmask[2] = (u8)0x00; lmask[3] = (u8)0x00;
+    lmask[4] = (u8)0x00; lmask[5] = (u8)0x00; lmask[6] = (u8)0x00; lmask[7] = (u8)0x00;
+    let _r2: i32 = ble_hci_simple(BLE_HCI_LE_SET_EVT_MASK, &lmask[0], (u8)8);
+
+    ble_copy_name(&g_ble_adv_name[0], 28, "ZenRTOS-C6");
+    g_ble_host_ready = true;
+    return 0;
+}
+
+@used
+fn zen_ble_scan_start() -> i32 {
+    if !g_ble_host_ready {
+        let rc: i32 = zen_ble_init();
+        if rc != 0 { return rc; }
+    }
+    let i: u32 = 0;
+    while i < BLE_SCAN_MAX {
+        g_ble_scan_tbl[i].valid = false;
+        g_ble_scan_tbl[i].name[0] = '\0';
+        i = i + 1;
+    }
+    g_ble_scan_cnt = 0;
+
+    // LE Set Scan Parameters (0x200B): Active=1, interval=0x0060 (60ms), window=0x0030 (30ms)
+    let sp: u8[7];
+    sp[0] = (u8)0x01; // Active scan (requests SCAN_RSP for device names)
+    sp[1] = (u8)0x60; sp[2] = (u8)0x00; // Interval 60ms
+    sp[3] = (u8)0x30; sp[4] = (u8)0x00; // Window 30ms
+    sp[5] = (u8)0x00; // Own address: Public
+    sp[6] = (u8)0x00; // Accept all advertisements
+    let rc1: i32 = ble_hci_simple(BLE_HCI_LE_SET_SCAN_PARAMS, &sp[0], (u8)7);
+    if rc1 != 0 {
+        return rc1;
+    }
+
+    // LE Set Scan Enable (0x200C): Enable=1, Filter_Duplicates=0
+    g_ble_scanning = true;
+    let se: u8[2];
+    se[0] = (u8)0x01;
+    se[1] = (u8)0x00;
+    let rc2: i32 = ble_hci_simple(BLE_HCI_LE_SET_SCAN_EN, &se[0], (u8)2);
+    if rc2 != 0 {
+        g_ble_scanning = false;
+        return rc2;
+    }
+    return 0;
+}
+
+@used
+fn zen_ble_scan_stop() -> i32 {
+    g_ble_scanning = false;
+    if !g_ble_host_ready {
+        return 0;
+    }
+    let se: u8[2];
+    se[0] = (u8)0x00;
+    se[1] = (u8)0x00;
+    return ble_hci_simple(BLE_HCI_LE_SET_SCAN_EN, &se[0], (u8)2);
+}
+
+@used
+fn zen_ble_scan_count() -> u32 {
+    return g_ble_scan_cnt;
+}
+
+@used
+fn zen_ble_scan_get_entry(idx: u32, out_addr: u8*, out_type: u8*,
+                          out_rssi: i8*, out_name: char*, name_cap: usize) -> bool {
+    if idx >= g_ble_scan_cnt || !g_ble_scan_tbl[idx].valid {
+        return false;
+    }
+    if out_addr != (u8*)0 {
+        let k: usize = 0;
+        while k < 6 {
+            out_addr[k] = g_ble_scan_tbl[idx].addr[k];
+            k = k + 1;
+        }
+    }
+    if out_type != (u8*)0 { *out_type = g_ble_scan_tbl[idx].addr_type; }
+    if out_rssi != (i8*)0 { *out_rssi = g_ble_scan_tbl[idx].rssi; }
+    if out_name != (char*)0 && name_cap > 0 {
+        ble_copy_name(out_name, name_cap, &g_ble_scan_tbl[idx].name[0]);
+    }
+    return true;
+}
+
+@used
+fn zen_ble_adv_start(dev_name: char*) -> i32 {
+    if !g_ble_host_ready {
+        let rc: i32 = zen_ble_init();
+        if rc != 0 { return rc; }
+    }
+    if dev_name != (char*)0 && dev_name[0] != '\0' {
+        ble_copy_name(&g_ble_adv_name[0], 28, dev_name);
+    }
+
+    // Stop advertising first in case already active
+    let off: u8 = 0;
+    let _r0: i32 = ble_hci_simple(BLE_HCI_LE_SET_ADV_EN, &off, (u8)1);
+
+    // 1. LE Set Advertising Parameters (0x2006): 100-150ms, ADV_IND (connectable), ch 37/38/39
+    let ap: u8[15];
+    let i: usize = 0;
+    while i < 15 { ap[i] = (u8)0; i = i + 1; }
+    ap[0] = (u8)0xA0; ap[1] = (u8)0x00; // Min 100ms
+    ap[2] = (u8)0xF0; ap[3] = (u8)0x00; // Max 150ms
+    ap[4] = (u8)0x00;                   // ADV_IND (connectable undirected)
+    ap[5] = (u8)0x00;                   // Own addr: Public
+    ap[13] = (u8)0x07;                  // Channels 37, 38, 39
+    let rc1: i32 = ble_hci_simple(BLE_HCI_LE_SET_ADV_PARAMS, &ap[0], (u8)15);
+    if rc1 != 0 { return rc1; }
+
+    // 2. LE Set Advertising Data (0x2008): [len(1), Flags(3), Complete Local Name(2+nlen), pad..31]
+    let ad: u8[32];
+    i = 0;
+    while i < 32 { ad[i] = (u8)0; i = i + 1; }
+    let nlen: usize = 0;
+    while g_ble_adv_name[nlen] != '\0' && nlen < 24 {
+        nlen = nlen + 1;
+    }
+    ad[1] = (u8)0x02; ad[2] = (u8)0x01; ad[3] = (u8)0x06; // LE General Discoverable | No BR/EDR
+    ad[4] = (u8)(1 + nlen);
+    ad[5] = (u8)0x09; // Complete Local Name
+    i = 0;
+    while i < nlen {
+        ad[6 + i] = (u8)g_ble_adv_name[i];
+        i = i + 1;
+    }
+    ad[0] = (u8)(5 + nlen);
+    let rc2: i32 = ble_hci_simple(BLE_HCI_LE_SET_ADV_DATA, &ad[0], (u8)32);
+    if rc2 != 0 { return rc2; }
+
+    // 3. LE Set Scan Response Data (0x2009): 16-bit Service UUIDs (0x180A Device Info, 0x181A Env Sensing)
+    let sr: u8[32];
+    i = 0;
+    while i < 32 { sr[i] = (u8)0; i = i + 1; }
+    sr[0] = (u8)6;
+    sr[1] = (u8)5; sr[2] = (u8)0x03; // Complete List of 16-bit Service UUIDs
+    sr[3] = (u8)0x0A; sr[4] = (u8)0x18;
+    sr[5] = (u8)0x1A; sr[6] = (u8)0x18;
+    let _r3: i32 = ble_hci_simple(BLE_HCI_LE_SET_SCAN_RSP, &sr[0], (u8)32);
+
+    // 4. LE Set Advertising Enable (0x200A)
+    let on: u8 = 1;
+    let rc4: i32 = ble_hci_simple(BLE_HCI_LE_SET_ADV_EN, &on, (u8)1);
+    if rc4 != 0 { return rc4; }
+    g_ble_adv_active = true;
+    g_ble_adv_wanted = true;
+    return 0;
+}
+
+@used
+fn zen_ble_adv_stop() -> i32 {
+    g_ble_adv_active = false;
+    g_ble_adv_wanted = false;
+    if !g_ble_host_ready {
+        return 0;
+    }
+    let off: u8 = 0;
+    return ble_hci_simple(BLE_HCI_LE_SET_ADV_EN, &off, (u8)1);
+}
+
+@used
+fn zen_ble_is_advertising() -> bool {
+    return g_ble_adv_active;
+}
+
+@used
+fn zen_ble_get_adv_name() -> char* {
+    return &g_ble_adv_name[0];
+}
+
+@used
+fn zen_ble_is_connected() -> bool {
+    return g_ble_connected;
+}
+
+@used
+fn zen_ble_get_conn_handle() -> u16 {
+    return g_ble_conn_handle;
+}
+
+@used
+fn zen_ble_get_peer_addr(out_addr: u8*) {
+    if out_addr == (u8*)0 { return; }
+    let i: usize = 0;
+    while i < 6 {
+        out_addr[i] = g_ble_peer_addr[i];
+        i = i + 1;
+    }
+}
+
+@used
+fn zen_ble_get_peer_addr_type() -> u8 {
+    return g_ble_peer_type;
+}

@@ -630,6 +630,12 @@ static uint8_t    g_hci_rsp_buf[64];
 static uint8_t    g_hci_rsp_len = 0;
 static uint32_t   g_hci_evt_cnt = 0;
 static uint32_t   g_hci_acl_cnt = 0;
+typedef void (*ble_evt_host_cb_t)(const uint8_t *ev, uint16_t len);
+static ble_evt_host_cb_t g_ble_evt_host_cb = NULL;
+
+void ble_drv_set_evt_cb(void *cb) {
+    g_ble_evt_host_cb = (ble_evt_host_cb_t)cb;
+}
 
 static int ble_hci_evt_rx_cb(uint8_t *hci_ev, void *arg) {
     (void)arg;
@@ -653,6 +659,8 @@ static int ble_hci_evt_rx_cb(uint8_t *hci_ev, void *arg) {
                 rtos_sem_signal(&g_hci_cmd_sem);
             }
         }
+    } else if (g_ble_evt_host_cb) {
+        g_ble_evt_host_cb(hci_ev, (uint16_t)(plen + 2U));
     }
     r_ble_hci_trans_buf_free(hci_ev);
     return 0;

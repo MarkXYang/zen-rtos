@@ -14,6 +14,7 @@
 #include "zen_httpd.h"
 #include "zen_tls_crypto.h"
 #include "zen_tls.h"
+#include "zen_ble.h"
 
 static uint32_t g_test_led_toggles = 0;
 void bsp_uart_puts(const char *s) { (void)s; }
@@ -1825,6 +1826,157 @@ static void test_zen_tls13_handshake_and_https(void) {
     printf("          TLS 1.3 X25519 + ChaCha20-Poly1305 handshake & HTTPS GET verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 25: ZenBLE Pure Zen-C HCI + GAP Scanner & Advertiser
+// -------------------------------------------------------------------------
+static void (*g_mock_ble_evt_cb)(const uint8_t *ev, uint16_t len) = NULL;
+static uint16_t g_mock_ble_opcodes[16];
+static uint32_t g_mock_ble_cmd_count = 0;
+static uint8_t  g_mock_ble_last_adv_data[32];
+static uint8_t  g_mock_ble_last_adv_len = 0;
+
+int32_t ble_drv_init(void) { return 0; }
+void ble_drv_set_evt_cb(void *cb) {
+    g_mock_ble_evt_cb = (void (*)(const uint8_t *, uint16_t))cb;
+}
+int32_t ble_drv_hci_cmd_sync(uint16_t opcode, const uint8_t *params, uint8_t plen,
+                             uint8_t *rsp_out, uint8_t rsp_cap, uint32_t timeout_ms) {
+    (void)timeout_ms;
+    if (g_mock_ble_cmd_count < 16) {
+        g_mock_ble_opcodes[g_mock_ble_cmd_count] = opcode;
+    }
+    g_mock_ble_cmd_count++;
+    if (opcode == 0x2008 && params != NULL && plen >= 1) {
+        g_mock_ble_last_adv_len = params[0];
+        if (g_mock_ble_last_adv_len <= 31 && plen >= 1 + g_mock_ble_last_adv_len) {
+            memcpy(g_mock_ble_last_adv_data, params + 1, g_mock_ble_last_adv_len);
+        }
+    }
+    if (rsp_out && rsp_cap >= 6) {
+        rsp_out[0] = 0x0E; // Command Complete
+        rsp_out[1] = 4;
+        rsp_out[2] = 1;
+        rsp_out[3] = (uint8_t)(opcode & 0xFF);
+        rsp_out[4] = (uint8_t)((opcode >> 8) & 0xFF);
+        rsp_out[5] = 0x00; // Status: Success
+    }
+    return 6;
+}
+
+static void test_zen_ble_hci_gap_scan_and_adv(void) {
+    printf("[TEST 25] Verifying ZenBLE HCI setup, GAP scanner dedup/name merge, and advertiser...\n");
+    g_mock_ble_cmd_count = 0;
+    g_mock_ble_evt_cb = NULL;
+    g_mock_ble_last_adv_len = 0;
+
+    // 1. Host init: should register event callback + Set Event Mask (0x0C01) + LE Set Event Mask (0x2001)
+    assert(zen_ble_init() == 0);
+    assert(g_mock_ble_evt_cb != NULL);
+    assert(g_mock_ble_cmd_count == 2);
+    assert(g_mock_ble_opcodes[0] == 0x0C01);
+    assert(g_mock_ble_opcodes[1] == 0x2001);
+
+    // 2. AD Complete Local Name parser
+    uint8_t ad_sample[] = { 0x02, 0x01, 0x06, 0x0B, 0x09,
+                            'Z','e','n','R','T','O','S','-','C','6' };
+    char parsed_name[32];
+    assert(zen_ble_parse_ad_name(ad_sample, sizeof(ad_sample), parsed_name, sizeof(parsed_name)));
+    assert(strcmp(parsed_name, "ZenRTOS-C6") == 0);
+
+    // 3. Active GAP scan + LE Advertising Report (unnamed) + SCAN_RSP (named) dedup merge
+    g_mock_ble_cmd_count = 0;
+    assert(zen_ble_scan_start() == 0);
+    assert(g_mock_ble_cmd_count == 2);
+    assert(g_mock_ble_opcodes[0] == 0x200B); // LE Set Scan Parameters
+    assert(g_mock_ble_opcodes[1] == 0x200C); // LE Set Scan Enable (1)
+
+    // Inject ADV_IND (no name) from 11:22:33:44:55:66 (wire LSB-first: 66 55 44 33 22 11)
+    uint8_t adv_rpt1[] = {
+        0x3E, 15,   // LE Meta Event, plen=15
+        0x02,       // Subevent: LE Advertising Report
+        0x01,       // Num_Reports = 1
+        0x00,       // Event_Type = ADV_IND
+        0x01,       // Address_Type = Random
+        0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // BD_ADDR (LSB first)
+        0x03,       // Data_Length = 3
+        0x02, 0x01, 0x06, // Flags only
+        (uint8_t)(-62)    // RSSI = -62 dBm
+    };
+    g_mock_ble_evt_cb(adv_rpt1, sizeof(adv_rpt1));
+    assert(zen_ble_scan_count() == 1);
+
+    // Inject SCAN_RSP from same MAC with Complete Local Name "ZenSensor" and stronger RSSI -54 dBm
+    uint8_t adv_rpt2[] = {
+        0x3E, 23,   // LE Meta Event, plen=23
+        0x02,       // Subevent: LE Advertising Report
+        0x01,       // Num_Reports = 1
+        0x04,       // Event_Type = SCAN_RSP
+        0x01,       // Address_Type = Random
+        0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        11,         // Data_Length = 11
+        10, 0x09, 'Z','e','n','S','e','n','s','o','r',
+        (uint8_t)(-54)
+    };
+    g_mock_ble_evt_cb(adv_rpt2, sizeof(adv_rpt2));
+    assert(zen_ble_scan_count() == 1); // Deduplicated into same slot
+
+    uint8_t mac[6];
+    uint8_t atype = 0;
+    int8_t  rssi = 0;
+    char    name[32];
+    assert(zen_ble_scan_get_entry(0, mac, &atype, &rssi, name, sizeof(name)));
+    assert(mac[0] == 0x11 && mac[1] == 0x22 && mac[5] == 0x66);
+    assert(atype == 1);
+    assert(rssi == -54);
+    assert(strcmp(name, "ZenSensor") == 0);
+    assert(zen_ble_scan_stop() == 0);
+
+    // 4. Connectable Peripheral Advertiser (ADV_IND)
+    g_mock_ble_cmd_count = 0;
+    assert(zen_ble_adv_start("ZenRTOS-C6") == 0);
+    assert(zen_ble_is_advertising());
+    assert(strcmp(zen_ble_get_adv_name(), "ZenRTOS-C6") == 0);
+    assert(g_mock_ble_cmd_count == 5);
+    assert(g_mock_ble_opcodes[0] == 0x200A); // LE Set Adv Enable (0, clean stop)
+    assert(g_mock_ble_opcodes[1] == 0x2006); // LE Set Adv Params
+    assert(g_mock_ble_opcodes[2] == 0x2008); // LE Set Adv Data
+    assert(g_mock_ble_opcodes[3] == 0x2009); // LE Set Scan Rsp Data
+    assert(g_mock_ble_opcodes[4] == 0x200A); // LE Set Adv Enable (1)
+    assert(zen_ble_parse_ad_name(g_mock_ble_last_adv_data, g_mock_ble_last_adv_len, name, sizeof(name)));
+    assert(strcmp(name, "ZenRTOS-C6") == 0);
+
+    // 5. LE Connection Complete -> Disconnection Complete (auto re-advertise)
+    uint8_t conn_ev[] = {
+        0x3E, 19,
+        0x01,       // Subevent: LE Connection Complete
+        0x00,       // Status: Success
+        0x40, 0x00, // Connection Handle = 0x0040
+        0x01,       // Role = Peripheral
+        0x00,       // Peer_Address_Type = Public
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, // Peer BD_ADDR (LSB first -> FF:EE:DD:CC:BB:AA)
+        0x18, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00
+    };
+    g_mock_ble_evt_cb(conn_ev, sizeof(conn_ev));
+    assert(zen_ble_is_connected());
+    assert(!zen_ble_is_advertising());
+    assert(zen_ble_get_conn_handle() == 0x0040);
+    zen_ble_get_peer_addr(mac);
+    assert(mac[0] == 0xFF && mac[5] == 0xAA);
+
+    uint8_t disc_ev[] = {
+        0x05, 4,    // Disconnection Complete
+        0x00,       // Status
+        0x40, 0x00, // Handle = 0x0040
+        0x13        // Reason: Remote User Terminated
+    };
+    g_mock_ble_evt_cb(disc_ev, sizeof(disc_ev));
+    assert(!zen_ble_is_connected());
+    assert(zen_ble_adv_stop() == 0);
+    assert(!zen_ble_is_advertising());
+
+    printf("          ZenBLE HCI + GAP scanner & connectable peripheral verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -1854,9 +2006,10 @@ int main(void) {
     test_zen_httpd_and_ws_server();
     test_zen_tls_crypto_vectors();
     test_zen_tls13_handshake_and_https();
+    test_zen_ble_hci_gap_scan_and_adv();
 
     printf("====================================================\n");
-    printf("  ALL 24 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 25 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }
