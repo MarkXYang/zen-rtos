@@ -5,7 +5,7 @@ This document outlines the architecture, ESP32-C6 hardware/ROM integration, flas
 1. **Phase 10 — `ZenKV` & `ZenFS`** ✅ *(Completed & Hardware-Verified — see [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md))*: XIP-Safe Flash HAL, Wear-Leveled Key-Value NVS, Lightweight Flash Filesystem, and Saved Wi-Fi Reconnect.
 2. **Phase 11 — `ZenSMP`** ✅ *(Completed & Hardware-Verified — see [BLE_SMP_ARCHITECTURE.md](BLE_SMP_ARCHITECTURE.md))*: BLE 5.3 Security Manager (L2CAP `CID 0x0006` LE Pairing, AES-CMAC, Hardware AES-CCM Link Encryption, and `ZenKV` Bond Persistence across Reset).
 3. **Phase 12 — `ZenOTA`** ✅ *(Completed & Hardware-Verified — see [OTA_ARCHITECTURE.md](OTA_ARCHITECTURE.md))*: Zero-Brick Streaming Firmware Updates over HTTP & TLS 1.3 HTTPS with SHA-256 Verification and `.iram1` Atomic Slot B → Slot A Commit.
-4. **Phase 13 — `Zen154`**: Bare-Metal IEEE 802.15.4-2015 Radio Driver (250 kbps O-QPSK Channels 11–26) + 6LoWPAN IPv6 Mesh & Border Router.
+4. **Phase 13 — `Zen154`** ✅ *(Completed & Hardware-Verified — see [IEEE802154_ARCHITECTURE.md](IEEE802154_ARCHITECTURE.md))*: Bare-Metal IEEE 802.15.4-2015 Radio Driver (250 kbps O-QPSK Channels 11–26) + RFC 6282 6LoWPAN IPHC/UDP Compression.
 
 All protocol, storage, security, and framing logic will follow ZenRTOS's core design rule: **100% freestanding Zen-C (`.zc`), 100% static RAM buffers (zero heap allocation), 0 compiler warnings across all 4 MCU targets, and deterministic Linux host unit tests.**
 

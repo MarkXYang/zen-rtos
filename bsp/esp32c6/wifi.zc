@@ -233,6 +233,24 @@ extern fn zen_ota_fetch(use_tls: bool, host: char*, port: u16,
 extern fn zen_ota_get_last_sha256(out_sha256: u8*);
 extern fn zen_ota_get_last_size() -> u32;
 
+// Zen154 Phase 13 IEEE 802.15.4 & 6LoWPAN API (bsp/esp32c6/zb_hal.c, ieee802154/zen_154.zc)
+extern fn zb_hal_is_inited() -> bool;
+extern fn zb_hal_get_version() -> u32;
+extern fn zb_hal_set_channel(ch: u8) -> i32;
+extern fn zb_hal_get_channel() -> u8;
+extern fn zb_hal_ed_scan(ch: u8, out_rssi: i8*) -> i32;
+extern fn zb_hal_rx_poll(out_mpdu: u8*, cap: u8, out_rssi: i8*, timeout_ms: u32) -> i32;
+extern fn zen_154_init(ch: u8, pan_id: u16, short_addr: u16) -> i32;
+extern fn zen_154_parse_frame(mpdu: u8*, len: usize,
+                              out_type: u8*, out_seq: u8*,
+                              out_pan: u16*, out_dst: u16*, out_src: u16*,
+                              out_pay_off: usize*, out_pay_len: usize*) -> bool;
+extern fn zen_154_tx_data(dst_short: u16, payload: u8*, plen: usize) -> i32;
+extern fn zen_154_get_pan_id() -> u16;
+extern fn zen_154_get_short_addr() -> u16;
+extern fn zen_154_get_tx_count() -> u32;
+extern fn zen_154_get_rx_count() -> u32;
+
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
 
@@ -2705,9 +2723,184 @@ fn cmd_ota(cmd: char*) {
     bsp_uart_puts("Usage: ota [status | verify | fetch <http|https> <host> <port> <path> [sha256] | apply]\n");
 }
 
+fn cmd_zbee(cmd: char*) {
+    if wifi_starts_with(cmd, "zbee init") {
+        let ch: u32 = 15;
+        if cmd[9] == ' ' {
+            let p: u32 = 0;
+            if wifi_parse_u32(&cmd[10], &p) && p >= 11 && p <= 26 { ch = p; }
+        }
+        let rc: i32 = zen_154_init((u8)ch, (u16)0xCAFE, (u16)0x0001);
+        if rc != 0 {
+            bsp_uart_puts("[zbee] Init failed (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(")\n");
+            return;
+        }
+        bsp_uart_puts("[zbee] IEEE 802.15.4 ZB_MAC READY (ch=");
+        bsp_uart_putdec((u32)zb_hal_get_channel());
+        bsp_uart_puts(", PAN=0x");
+        ble_put_hex16(zen_154_get_pan_id());
+        bsp_uart_puts(", Short=0x");
+        ble_put_hex16(zen_154_get_short_addr());
+        bsp_uart_puts(", hw_ver=0x");
+        ble_put_hex16((u16)(zb_hal_get_version() & (u32)0xFFFF));
+        bsp_uart_puts(")\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "zbee ch ") {
+        if !zb_hal_is_inited() {
+            bsp_uart_puts("[zbee] Run 'zbee init' first.\n");
+            return;
+        }
+        let ch: u32 = 0;
+        if !wifi_parse_u32(&cmd[8], &ch) || ch < 11 || ch > 26 {
+            bsp_uart_puts("Usage: zbee ch <11..26>\n");
+            return;
+        }
+        if zb_hal_set_channel((u8)ch) == 0 {
+            bsp_uart_puts("[zbee] Tuned to IEEE 802.15.4 channel ");
+            bsp_uart_putdec(ch);
+            bsp_uart_puts(" (");
+            bsp_uart_putdec(2405 + (ch - 11) * 5);
+            bsp_uart_puts(" MHz)\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "zbee edscan") {
+        if !zb_hal_is_inited() {
+            bsp_uart_puts("[zbee] Run 'zbee init' first.\n");
+            return;
+        }
+        bsp_uart_puts("[zbee] 2.4 GHz IEEE 802.15.4 Energy Detection Scan (Ch 11..26):\n");
+        let ch: u8 = 11;
+        while ch <= (u8)26 {
+            let rssi: i8 = (i8)(-100);
+            let rc: i32 = zb_hal_ed_scan(ch, &rssi);
+            bsp_uart_puts("  Ch ");
+            bsp_uart_putdec((u32)ch);
+            bsp_uart_puts(" (");
+            bsp_uart_putdec(2405 + ((u32)ch - 11) * 5);
+            bsp_uart_puts(" MHz): ");
+            if rc == 0 {
+                wifi_put_i32((i32)rssi);
+                bsp_uart_puts(" dBm  ");
+                let bars: i32 = ((i32)rssi + 100) / 3;
+                if bars < 0 { bars = 0; }
+                if bars > 20 { bars = 20; }
+                let b: i32 = 0;
+                while b < bars { bsp_uart_putc('#'); b = b + 1; }
+                bsp_uart_puts("\n");
+            } else {
+                bsp_uart_puts("timeout\n");
+            }
+            ch = ch + (u8)1;
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "zbee tx ") {
+        if !zb_hal_is_inited() {
+            bsp_uart_puts("[zbee] Run 'zbee init' first.\n");
+            return;
+        }
+        let msg: char* = &cmd[8];
+        let mlen: usize = 0;
+        while msg[mlen] != '\0' && mlen < 100 { mlen = mlen + 1; }
+        let rc: i32 = zen_154_tx_data((u16)0xFFFF, (u8*)msg, mlen);
+        if rc == 0 {
+            bsp_uart_puts("[zbee] Transmitted ");
+            bsp_uart_putdec((u32)mlen);
+            bsp_uart_puts(" B broadcast frame on Ch ");
+            bsp_uart_putdec((u32)zb_hal_get_channel());
+            bsp_uart_puts(" (PAN=0x");
+            ble_put_hex16(zen_154_get_pan_id());
+            bsp_uart_puts(")\n");
+        } else {
+            bsp_uart_puts("[zbee] TX failed (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "zbee sniff") {
+        if !zb_hal_is_inited() {
+            bsp_uart_puts("[zbee] Run 'zbee init' first.\n");
+            return;
+        }
+        let sec: u32 = 5;
+        if cmd[10] == ' ' {
+            let p: u32 = 0;
+            if wifi_parse_u32(&cmd[11], &p) && p > 0 && p <= 30 { sec = p; }
+        }
+        bsp_uart_puts("[zbee] Sniffing 802.15.4 Ch ");
+        bsp_uart_putdec((u32)zb_hal_get_channel());
+        bsp_uart_puts(" for ");
+        bsp_uart_putdec(sec);
+        bsp_uart_puts("s...\n");
+        let start_t: u32 = rtos::rtos_get_tick();
+        let cnt: u32 = 0;
+        let mpdu: u8[128];
+        while (rtos::rtos_get_tick() - start_t) < (sec * 1000) {
+            let rssi: i8 = 0;
+            let n: i32 = zb_hal_rx_poll(&mpdu[0], (u8)127, &rssi, 250);
+            if n > 0 {
+                cnt = cnt + 1;
+                let ft: u8 = 0; let seq: u8 = 0;
+                let pan: u16 = 0; let dst: u16 = 0; let src: u16 = 0;
+                let poff: usize = 0; let plen: usize = 0;
+                let _ok: bool = zen_154_parse_frame(&mpdu[0], (usize)n, &ft, &seq, &pan, &dst, &src, &poff, &plen);
+                bsp_uart_puts("  RX len=");
+                bsp_uart_putdec((u32)n);
+                bsp_uart_puts(" type=");
+                bsp_uart_putdec((u32)ft);
+                bsp_uart_puts(" seq=");
+                bsp_uart_putdec((u32)seq);
+                bsp_uart_puts(" PAN=0x");
+                ble_put_hex16(pan);
+                bsp_uart_puts(" 0x");
+                ble_put_hex16(src);
+                bsp_uart_puts("->0x");
+                ble_put_hex16(dst);
+                bsp_uart_puts(" RSSI=");
+                wifi_put_i32((i32)rssi);
+                bsp_uart_puts(" dBm\n");
+            }
+        }
+        bsp_uart_puts("[zbee] Sniff done. Frames captured: ");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts("\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "zbee status") || cmd[4] == '\0' {
+        if !zb_hal_is_inited() {
+            bsp_uart_puts("[zbee] Radio IDLE (run 'zbee init [11..26]').\n");
+            return;
+        }
+        bsp_uart_puts("[zbee] State   : ENABLED (IEEE 802.15.4 O-QPSK 250 kbps)\n[zbee] Channel : ");
+        bsp_uart_putdec((u32)zb_hal_get_channel());
+        bsp_uart_puts(" (");
+        bsp_uart_putdec(2405 + ((u32)zb_hal_get_channel() - 11) * 5);
+        bsp_uart_puts(" MHz) | PAN=0x");
+        ble_put_hex16(zen_154_get_pan_id());
+        bsp_uart_puts(" | Short=0x");
+        ble_put_hex16(zen_154_get_short_addr());
+        bsp_uart_puts("\n[zbee] Frames  : ");
+        bsp_uart_putdec(zen_154_get_tx_count());
+        bsp_uart_puts(" tx | ");
+        bsp_uart_putdec(zen_154_get_rx_count());
+        bsp_uart_puts(" rx\n");
+        return;
+    }
+    bsp_uart_puts("Usage: zbee [init [11..26] | ch <11..26> | edscan | sniff [sec] | tx <msg> | status]\n");
+}
+
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell
 @used
 fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if wifi_starts_with(cmd, "zbee") && (cmd[4] == '\0' || cmd[4] == ' ') {
+        cmd_zbee(cmd);
+        return true;
+    }
     if wifi_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
         cmd_ota(cmd);
         return true;

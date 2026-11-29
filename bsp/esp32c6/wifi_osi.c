@@ -890,6 +890,9 @@ extern int       coex_wifi_release(uint32_t event);
 extern int       coex_event_duration_get(uint32_t event, uint32_t *duration);
 extern int       coex_pti_get(uint32_t event, uint8_t *pti);
 extern int       coex_register_start_cb(int (*cb)(void));
+extern int       esp_coex_ieee802154_txrx_pti_set(int level);
+extern int       esp_coex_ieee802154_ack_pti_set(int level);
+extern void      coex_schm_status_bit_set(uint32_t type, uint32_t status);
 
 static int32_t osi_semphr_take_from_isr(void *s, void *hptw) {
     (void)hptw;
@@ -1122,6 +1125,24 @@ static const char *auth_mode_str(wifi_auth_mode_t m) {
         case WIFI_AUTH_WPA2_WPA3_PSK:   return "WPA2/3  ";
         default:                        return "OTHER   ";
     }
+}
+
+static bool s_coex_inited = false;
+
+void bsp_coex_zb_enable(void) {
+    if (!s_coex_inited) {
+        (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
+        (void)coex_pre_init();
+        (void)coex_init();
+        (void)coex_enable();
+        s_coex_inited = true;
+    }
+    if (g_wifi_state == 0) {
+        phy_wifi_enable_set(0);
+    }
+    coex_schm_status_bit_set(1, 1); // ESP-IDF esp_coex_wifi_i154_enable()
+    (void)esp_coex_ieee802154_txrx_pti_set(3); // IEEE802154_HIGH
+    (void)esp_coex_ieee802154_ack_pti_set(3);
 }
 
 int32_t wifi_drv_init(void) {

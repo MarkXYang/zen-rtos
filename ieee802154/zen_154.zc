@@ -1,0 +1,246 @@
+// Zen154 (Phase 13): Pure Zen-C IEEE 802.15.4-2015 MAC & RFC 6282 6LoWPAN Codec
+// 100% static memory, zero heap allocation. Runs atop bsp/esp32c6/zb_hal.c.
+
+extern fn zb_hal_init() -> i32;
+extern fn zb_hal_set_channel(ch: u8) -> i32;
+extern fn zb_hal_set_pan_short(pan_id: u16, short_addr: u16) -> i32;
+extern fn zb_hal_tx_frame(mpdu: u8*, len: u8) -> i32;
+
+// Unique Z154_ prefix constants
+def Z154_FCF_DATA_SHORT: u16  = 0x8841; // Type=Data(1), PAN Comp=1, Dst=Short(2), Src=Short(2)
+def Z154_IPHC_B0: u8          = 0x7E;   // IPHC(011) | TF=11(elided) | NH=1(NHC) | HLIM=10(64)
+def Z154_IPHC_B1: u8          = 0x22;   // CID=0 | SAC=0 | SAM=10(16b LL) | M=0 | DAC=0 | DAM=10(16b LL)
+def Z154_NHC_UDP: u8          = 0xF0;   // LOWPAN_NHC UDP (11110 | C=0 | P=00 -> full 16b ports + csum)
+
+let g_z154_pan: u16           = 0xCAFE;
+let g_z154_short: u16         = 0x0001;
+let g_z154_seq: u8            = 1;
+let g_z154_tx_cnt: u32        = 0;
+let g_z154_rx_cnt: u32        = 0;
+
+fn z154_rd16_le(p: u8*) -> u16 {
+    return (u16)p[0] | ((u16)p[1] << 8);
+}
+
+fn z154_wr16_le(p: u8*, v: u16) {
+    p[0] = (u8)(v & (u16)0xFF);
+    p[1] = (u8)((v >> 8) & (u16)0xFF);
+}
+
+// IEEE 802.15.4 ITU-T CRC-16 FCS (reflected polynomial 0x8408, init 0x0000)
+@used
+fn zen_154_crc16(data: u8*, len: usize) -> u16 {
+    let crc: u16 = 0;
+    let i: usize = 0;
+    while i < len {
+        crc = crc ^ (u16)data[i];
+        let b: u32 = 0;
+        while b < 8 {
+            if (crc & (u16)1) != 0 {
+                crc = (crc >> 1) ^ (u16)0x8408;
+            } else {
+                crc = crc >> 1;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+@used
+fn zen_154_init(ch: u8, pan_id: u16, short_addr: u16) -> i32 {
+    let rc: i32 = zb_hal_init();
+    if rc != 0 { return rc; }
+    let use_ch: u8 = ch;
+    if use_ch < (u8)11 || use_ch > (u8)26 { use_ch = (u8)15; }
+    let _c: i32 = zb_hal_set_channel(use_ch);
+    let _p: i32 = zb_hal_set_pan_short(pan_id, short_addr);
+    g_z154_pan   = pan_id;
+    g_z154_short = short_addr;
+    return 0;
+}
+
+@used
+fn zen_154_build_data_frame(out: u8*, cap: usize, seq: u8,
+                            pan_id: u16, dst_short: u16, src_short: u16,
+                            payload: u8*, plen: usize) -> i32 {
+    if out == (u8*)0 || (9 + plen) > cap || (9 + plen) > 125 {
+        return -1;
+    }
+    z154_wr16_le(&out[0], Z154_FCF_DATA_SHORT);
+    out[2] = seq;
+    z154_wr16_le(&out[3], pan_id);
+    z154_wr16_le(&out[5], dst_short);
+    z154_wr16_le(&out[7], src_short);
+    let i: usize = 0;
+    while i < plen {
+        out[9 + i] = payload[i];
+        i = i + 1;
+    }
+    return (i32)(9 + plen);
+}
+
+@used
+fn zen_154_parse_frame(mpdu: u8*, len: usize,
+                       out_type: u8*, out_seq: u8*,
+                       out_pan: u16*, out_dst: u16*, out_src: u16*,
+                       out_pay_off: usize*, out_pay_len: usize*) -> bool {
+    if mpdu == (u8*)0 || len < 3 { return false; }
+    let fcf: u16 = z154_rd16_le(&mpdu[0]);
+    let ftype: u8 = (u8)(fcf & (u16)0x07);
+    let pan_comp: bool = (fcf & (u16)0x0040) != 0;
+    let dst_mode: u8 = (u8)((fcf >> 10) & (u16)0x03);
+    let src_mode: u8 = (u8)((fcf >> 14) & (u16)0x03);
+
+    if out_type != (u8*)0 { *out_type = ftype; }
+    if out_seq != (u8*)0  { *out_seq  = mpdu[2]; }
+
+    let pos: usize = 3;
+    let pan: u16 = 0;
+    let dst: u16 = 0;
+    let src: u16 = 0;
+
+    if dst_mode == (u8)2 {
+        if pos + 4 > len { return false; }
+        pan = z154_rd16_le(&mpdu[pos]);
+        dst = z154_rd16_le(&mpdu[pos + 2]);
+        pos = pos + 4;
+    } else if dst_mode == (u8)3 {
+        if pos + 10 > len { return false; }
+        pan = z154_rd16_le(&mpdu[pos]);
+        dst = z154_rd16_le(&mpdu[pos + 2]);
+        pos = pos + 10;
+    }
+
+    if src_mode == (u8)2 {
+        if !pan_comp {
+            if pos + 2 > len { return false; }
+            pan = z154_rd16_le(&mpdu[pos]);
+            pos = pos + 2;
+        }
+        if pos + 2 > len { return false; }
+        src = z154_rd16_le(&mpdu[pos]);
+        pos = pos + 2;
+    } else if src_mode == (u8)3 {
+        if !pan_comp {
+            if pos + 2 > len { return false; }
+            pos = pos + 2;
+        }
+        if pos + 8 > len { return false; }
+        src = z154_rd16_le(&mpdu[pos]);
+        pos = pos + 8;
+    }
+
+    if out_pan != (u16*)0     { *out_pan = pan; }
+    if out_dst != (u16*)0     { *out_dst = dst; }
+    if out_src != (u16*)0     { *out_src = src; }
+    if out_pay_off != (usize*)0 { *out_pay_off = pos; }
+    if out_pay_len != (usize*)0 { *out_pay_len = len - pos; }
+    g_z154_rx_cnt = g_z154_rx_cnt + 1;
+    return true;
+}
+
+@used
+fn zen_154_tx_data(dst_short: u16, payload: u8*, plen: usize) -> i32 {
+    let frame: u8[128];
+    let flen: i32 = zen_154_build_data_frame(&frame[0], 125, g_z154_seq,
+                                             g_z154_pan, dst_short, g_z154_short,
+                                             payload, plen);
+    if flen < 0 { return flen; }
+    g_z154_seq = g_z154_seq + (u8)1;
+    let rc: i32 = zb_hal_tx_frame(&frame[0], (u8)flen);
+    if rc == 0 { g_z154_tx_cnt = g_z154_tx_cnt + 1; }
+    return rc;
+}
+
+@used
+fn zen_154_get_pan_id() -> u16 { return g_z154_pan; }
+@used
+fn zen_154_get_short_addr() -> u16 { return g_z154_short; }
+@used
+fn zen_154_get_tx_count() -> u32 { return g_z154_tx_cnt; }
+@used
+fn zen_154_get_rx_count() -> u32 { return g_z154_rx_cnt; }
+
+// ===========================================================================
+// RFC 6282 6LoWPAN IPHC + UDP NHC Header Compression / Decompression
+// Compresses 48-byte IPv6 link-local (fe80::ff:fe00:XXXX) + UDP header -> 13 bytes!
+// ===========================================================================
+fn z154_is_ll_short_ip6(ip: u8*) -> bool {
+    return ip[0] == (u8)0xFE && ip[1] == (u8)0x80 &&
+           ip[2] == (u8)0 && ip[3] == (u8)0 && ip[4] == (u8)0 && ip[5] == (u8)0 &&
+           ip[6] == (u8)0 && ip[7] == (u8)0 && ip[8] == (u8)0 && ip[9] == (u8)0 &&
+           ip[10] == (u8)0 && ip[11] == (u8)0xFF && ip[12] == (u8)0xFE && ip[13] == (u8)0;
+}
+
+@used
+fn zen_6lowpan_compress_udp(pkt: u8*, pkt_len: usize, out_buf: u8*, cap: usize) -> i32 {
+    if pkt == (u8*)0 || out_buf == (u8*)0 || pkt_len < 48 { return -1; }
+    if (pkt[0] & (u8)0xF0) != (u8)0x60 || pkt[6] != (u8)17 { return -2; } // IPv6 + UDP(17)
+    if !z154_is_ll_short_ip6(&pkt[8]) || !z154_is_ll_short_ip6(&pkt[24]) { return -3; }
+
+    let pay_len: usize = pkt_len - 48;
+    let out_len: usize = 13 + pay_len;
+    if out_len > cap { return -4; }
+
+    // IPHC (2B) + Src16 (2B) + Dst16 (2B) + NHC_UDP (1B) + Sport(2B) + Dport(2B) + Csum(2B) = 13B
+    out_buf[0]  = Z154_IPHC_B0;
+    out_buf[1]  = Z154_IPHC_B1;
+    out_buf[2]  = pkt[22]; out_buf[3]  = pkt[23]; // Src 16-bit IID
+    out_buf[4]  = pkt[38]; out_buf[5]  = pkt[39]; // Dst 16-bit IID
+    out_buf[6]  = Z154_NHC_UDP;
+    out_buf[7]  = pkt[40]; out_buf[8]  = pkt[41]; // UDP Src Port
+    out_buf[9]  = pkt[42]; out_buf[10] = pkt[43]; // UDP Dst Port
+    out_buf[11] = pkt[46]; out_buf[12] = pkt[47]; // UDP Checksum
+
+    let i: usize = 0;
+    while i < pay_len {
+        out_buf[13 + i] = pkt[48 + i];
+        i = i + 1;
+    }
+    return (i32)out_len;
+}
+
+@used
+fn zen_6lowpan_decompress_udp(comp: u8*, comp_len: usize, out: u8*, cap: usize) -> i32 {
+    if comp == (u8*)0 || out == (u8*)0 || comp_len < 13 { return -1; }
+    if comp[0] != Z154_IPHC_B0 || comp[1] != Z154_IPHC_B1 || comp[6] != Z154_NHC_UDP {
+        return -2;
+    }
+    let pay_len: usize = comp_len - 13;
+    let total: usize   = 48 + pay_len;
+    if total > cap { return -3; }
+
+    let i: usize = 0;
+    while i < 48 { out[i] = (u8)0; i = i + 1; }
+    let udp_len: u16 = (u16)(8 + pay_len);
+    out[0] = (u8)0x60; // IPv6 v6
+    out[4] = (u8)((udp_len >> 8) & (u16)0xFF);
+    out[5] = (u8)(udp_len & (u16)0xFF);
+    out[6] = (u8)17;   // Next Header = UDP
+    out[7] = (u8)64;   // Hop Limit = 64
+
+    // Reconstruct link-local IPv6 Src & Dst (fe80::ff:fe00:XXXX)
+    out[8]  = (u8)0xFE; out[9]  = (u8)0x80;
+    out[19] = (u8)0xFF; out[20] = (u8)0xFE;
+    out[22] = comp[2];  out[23] = comp[3];
+
+    out[24] = (u8)0xFE; out[25] = (u8)0x80;
+    out[35] = (u8)0xFF; out[36] = (u8)0xFE;
+    out[38] = comp[4];  out[39] = comp[5];
+
+    // Reconstruct 8-byte UDP header
+    out[40] = comp[7];  out[41] = comp[8];  // Sport
+    out[42] = comp[9];  out[43] = comp[10]; // Dport
+    out[44] = (u8)((udp_len >> 8) & (u16)0xFF);
+    out[45] = (u8)(udp_len & (u16)0xFF);
+    out[46] = comp[11]; out[47] = comp[12]; // Checksum
+
+    i = 0;
+    while i < pay_len {
+        out[48 + i] = comp[13 + i];
+        i = i + 1;
+    }
+    return (i32)total;
+}

@@ -17,6 +17,7 @@
 #include "zen_ble.h"
 #include "zen_storage.h"
 #include "zen_ota.h"
+#include "zen_154.h"
 
 static uint32_t g_test_led_toggles = 0;
 void bsp_uart_puts(const char *s) { (void)s; }
@@ -2557,6 +2558,80 @@ static void test_zen_ota_streaming_verify_and_commit(void) {
     printf("          ZenOTA streaming Slot B, SHA-256 & atomic commit verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 31: Zen154 IEEE 802.15.4 MAC, ITU-T CRC-16 & RFC 6282 6LoWPAN
+// -------------------------------------------------------------------------
+static uint8_t  g_mock_zb_last_tx[128];
+static uint8_t  g_mock_zb_last_tx_len = 0;
+
+int32_t  zb_hal_init(void) { return 0; }
+bool     zb_hal_is_inited(void) { return true; }
+uint32_t zb_hal_get_version(void) { return 0x220105UL; }
+int32_t  zb_hal_set_channel(uint8_t ch) { (void)ch; return 0; }
+uint8_t  zb_hal_get_channel(void) { return 15; }
+int32_t  zb_hal_set_pan_short(uint16_t pan, uint16_t sa) { (void)pan; (void)sa; return 0; }
+int32_t  zb_hal_ed_scan(uint8_t ch, int8_t *out_rssi) { (void)ch; if (out_rssi) *out_rssi = -85; return 0; }
+int32_t  zb_hal_rx_poll(uint8_t *o, uint8_t c, int8_t *r, uint32_t t) { (void)o; (void)c; (void)r; (void)t; return 0; }
+int32_t  zb_hal_tx_frame(const uint8_t *mpdu, uint8_t len) {
+    if (len > sizeof(g_mock_zb_last_tx)) len = (uint8_t)sizeof(g_mock_zb_last_tx);
+    memcpy(g_mock_zb_last_tx, mpdu, len);
+    g_mock_zb_last_tx_len = len;
+    return 0;
+}
+
+static void test_zen_154_mac_and_6lowpan(void) {
+    printf("[TEST 31] Verifying Zen154 802.15.4 MAC, CRC-16 FCS & RFC 6282 6LoWPAN...\n");
+
+    // 1. ITU-T CRC-16 FCS (reflected 0x8408, init 0x0000) check
+    const uint8_t crc_in[9] = { '1','2','3','4','5','6','7','8','9' };
+    assert(zen_154_crc16(crc_in, 9) == 0x2189U); // Kermit / IEEE 802.15.4 FCS standard vector
+
+    // 2. Build, transmit & parse IEEE 802.15.4 Data frame
+    assert(zen_154_init(15, 0xCAFE, 0x1234) == 0);
+    const char *msg = "Zen154-Sensor";
+    assert(zen_154_tx_data(0x5678, (const uint8_t *)msg, strlen(msg)) == 0);
+    assert(zen_154_get_tx_count() == 1);
+    assert(g_mock_zb_last_tx_len == 9 + strlen(msg));
+
+    uint8_t ft = 0, seq = 0;
+    uint16_t pan = 0, dst = 0, src = 0;
+    size_t poff = 0, plen = 0;
+    assert(zen_154_parse_frame(g_mock_zb_last_tx, g_mock_zb_last_tx_len,
+                               &ft, &seq, &pan, &dst, &src, &poff, &plen));
+    assert(ft == 1 && pan == 0xCAFE && dst == 0x5678 && src == 0x1234);
+    assert(plen == strlen(msg) && memcmp(g_mock_zb_last_tx + poff, msg, plen) == 0);
+
+    // 3. RFC 6282 6LoWPAN IPHC + UDP NHC round-trip (48 B header -> 13 B compressed!)
+    uint8_t ipv6_udp[64];
+    memset(ipv6_udp, 0, sizeof(ipv6_udp));
+    const char *udp_pay = "TEMP=23.4C";
+    size_t pay_len = strlen(udp_pay);
+    uint16_t udp_len = (uint16_t)(8 + pay_len);
+    ipv6_udp[0] = 0x60;
+    ipv6_udp[4] = (uint8_t)(udp_len >> 8); ipv6_udp[5] = (uint8_t)(udp_len & 0xFF);
+    ipv6_udp[6] = 17; ipv6_udp[7] = 64;
+    // Src fe80::ff:fe00:1234, Dst fe80::ff:fe00:5678
+    ipv6_udp[8] = 0xFE; ipv6_udp[9] = 0x80; ipv6_udp[19] = 0xFF; ipv6_udp[20] = 0xFE;
+    ipv6_udp[22] = 0x12; ipv6_udp[23] = 0x34;
+    ipv6_udp[24] = 0xFE; ipv6_udp[25] = 0x80; ipv6_udp[35] = 0xFF; ipv6_udp[36] = 0xFE;
+    ipv6_udp[38] = 0x56; ipv6_udp[39] = 0x78;
+    // UDP Sport=5683 (CoAP), Dport=5683, Csum=0xABCD
+    ipv6_udp[40] = 0x16; ipv6_udp[41] = 0x33;
+    ipv6_udp[42] = 0x16; ipv6_udp[43] = 0x33;
+    ipv6_udp[44] = (uint8_t)(udp_len >> 8); ipv6_udp[45] = (uint8_t)(udp_len & 0xFF);
+    ipv6_udp[46] = 0xAB; ipv6_udp[47] = 0xCD;
+    memcpy(ipv6_udp + 48, udp_pay, pay_len);
+
+    uint8_t comp[64], decomp[64];
+    int32_t clen = zen_6lowpan_compress_udp(ipv6_udp, 48 + pay_len, comp, sizeof(comp));
+    assert(clen == (int32_t)(13 + pay_len)); // 35 bytes saved!
+    int32_t dlen = zen_6lowpan_decompress_udp(comp, (size_t)clen, decomp, sizeof(decomp));
+    assert(dlen == (int32_t)(48 + pay_len));
+    assert(memcmp(decomp, ipv6_udp, 48 + pay_len) == 0);
+
+    printf("          Zen154 802.15.4 MAC, CRC-16 & RFC 6282 6LoWPAN verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -2592,9 +2667,10 @@ int main(void) {
     test_zen_kv_and_zen_fs();
     test_zen_ble_smp_crypto_pairing_and_bonding();
     test_zen_ota_streaming_verify_and_commit();
+    test_zen_154_mac_and_6lowpan();
 
     printf("====================================================\n");
-    printf("  ALL 30 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 31 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }
