@@ -85,6 +85,11 @@ SECTIONS
     {
         . = ALIGN(4);
         _sbss = .;
+        _bss_start_btdm = .;
+        _bss_end_btdm = .;
+        _data_start_btdm = .;
+        _data_end_btdm = .;
+        _data_start_btdm_rom = .;
         *(.bss)
         *(.bss*)
         *(.sbss)

@@ -71,6 +71,7 @@ ESP32C6_WIFI_LIBS := -Wl,--start-group \
                      $(ESP32C6_WIFI_DIR)/lib/libcoexist.a \
                      $(ESP32C6_WIFI_DIR)/lib/libphy.a \
                      $(ESP32C6_WIFI_DIR)/lib/libbtbb.a \
+                     $(ESP32C6_WIFI_DIR)/lib/libble_app.a \
                      -Wl,--end-group
 
 # NXP i.MX RT1021 Target Flags (Clang bare-metal ARM Cortex-M7)
@@ -251,6 +252,7 @@ $(BUILD_DIR)/zen_rtos_esp32c6_wifi.elf: kernel/rtos.c \
                                         bsp/esp32c6/startup.s \
                                         bsp/esp32c6/wifi_libc.c \
                                         bsp/esp32c6/wifi_osi.c \
+                                        bsp/esp32c6/ble_osi.c \
                                         bsp/esp32c6/link_wifi.ld \
                                         $(BUILD_DIR)/esp32c6_zc.c \
                                         $(BUILD_DIR)/esp32c6_wifi_heap_zc.c \

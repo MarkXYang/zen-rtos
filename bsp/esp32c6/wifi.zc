@@ -149,6 +149,14 @@ extern fn zen_mqtt_connect_tls(host: char*, port: u16,
                                keepalive_sec: u16, timeout_ms: u32) -> i32;
 extern fn zen_ws_connect_tls(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32;
 
+// ZenBLE Phase B1 Controller VHCI API (bsp/esp32c6/ble_osi.c)
+extern fn ble_drv_init() -> i32;
+extern fn ble_drv_is_inited() -> bool;
+extern fn ble_drv_read_bd_addr(out_mac: u8*) -> i32;
+extern fn ble_drv_get_version() -> char*;
+extern fn ble_drv_evt_count() -> u32;
+extern fn ble_drv_acl_count() -> u32;
+
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
 
@@ -1703,9 +1711,68 @@ fn cmd_wss(cmd: char*) {
     }
 }
 
+fn cmd_ble(cmd: char*) {
+    if wifi_starts_with(cmd, "ble init") {
+        bsp_uart_puts("[ble] Booting ESP32-C6 BLE 5.3 Controller (VHCI)...\n");
+        let rc: i32 = ble_drv_init();
+        if rc != 0 {
+            bsp_uart_puts("[ble] Init failed (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(")\n");
+            return;
+        }
+        bsp_uart_puts("[ble] Controller READY (HCI Reset OK, ver=");
+        bsp_uart_puts(ble_drv_get_version());
+        bsp_uart_puts(")\n");
+        let mac: u8[6];
+        if ble_drv_read_bd_addr(&mac[0]) == 0 {
+            bsp_uart_puts("[ble] Public BD_ADDR: ");
+            wifi_put_mac_raw(&mac[0]);
+            bsp_uart_puts("\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ble mac") {
+        if !ble_drv_is_inited() {
+            bsp_uart_puts("[ble] Controller not initialized (run 'ble init' first).\n");
+            return;
+        }
+        let mac: u8[6];
+        if ble_drv_read_bd_addr(&mac[0]) == 0 {
+            bsp_uart_puts("[ble] Public BD_ADDR: ");
+            wifi_put_mac_raw(&mac[0]);
+            bsp_uart_puts("\n");
+        } else {
+            bsp_uart_puts("[ble] HCI Read_BD_ADDR failed.\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ble status") || cmd[3] == '\0' {
+        if !ble_drv_is_inited() {
+            bsp_uart_puts("[ble] Controller IDLE (run 'ble init').\n");
+            return;
+        }
+        bsp_uart_puts("[ble] State   : ENABLED (BLE 5.3 VHCI)\n[ble] Version : ");
+        bsp_uart_puts(ble_drv_get_version());
+        bsp_uart_puts("\n[ble] HCI     : ");
+        bsp_uart_putdec(ble_drv_evt_count());
+        bsp_uart_puts(" evt rx | ");
+        bsp_uart_putdec(ble_drv_acl_count());
+        bsp_uart_puts(" acl rx\n[ble] Heap    : ");
+        bsp_uart_putdec(wifi_drv_free_heap());
+        bsp_uart_puts(" B free\n");
+        return;
+    }
+    bsp_uart_puts("Usage: ble [init | mac | status]\n");
+}
+
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell
 @used
 fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if wifi_starts_with(cmd, "ble") && (cmd[3] == '\0' || cmd[3] == ' ') {
+        cmd_ble(cmd);
+        return true;
+    }
     if wifi_starts_with(cmd, "https") && (cmd[5] == '\0' || cmd[5] == ' ') {
         cmd_https(cmd);
         return true;

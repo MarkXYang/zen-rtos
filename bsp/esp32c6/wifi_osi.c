@@ -444,6 +444,31 @@ static void osi_set_isr(int32_t n, void *f, void *arg) {
     g_ext_isr_arg[hw_num] = arg;
 }
 
+// Shared PLIC IRQ allocator for BLE Controller (slots 16..28, disjoint from Wi-Fi 1..12)
+static uint32_t s_ble_plic_next = 16U;
+int bsp_plic_alloc_isr(int source, int prio, void (*fn)(void *), void *arg, void **ret_handle) {
+    if (s_ble_plic_next > 28U) return -1;
+    uint32_t slot = s_ble_plic_next++;
+    g_ext_isr_fn[slot]  = (ext_isr_fn_t)fn;
+    g_ext_isr_arg[slot] = arg;
+    esp_rom_route_intr_matrix(0, (uint32_t)source, slot);
+    esprv_intc_int_set_type((int)slot, 0);
+    esprv_intc_int_set_priority((int)slot, (prio > 0) ? prio : 2);
+    esprv_intc_int_set_threshold(0);
+    esprv_intc_int_enable(1UL << slot);
+    if (ret_handle) *ret_handle = (void *)(uintptr_t)slot;
+    return 0;
+}
+
+void bsp_plic_free_isr(void *handle) {
+    uint32_t slot = (uint32_t)(uintptr_t)handle;
+    if (slot >= 16U && slot <= 28U) {
+        esprv_intc_int_disable(1UL << slot);
+        g_ext_isr_fn[slot]  = NULL;
+        g_ext_isr_arg[slot] = NULL;
+    }
+}
+
 static void osi_ints_on(uint32_t mask) {
     uint32_t hw_mask = remap_irq_mask(mask);
     esprv_intc_int_enable(hw_mask);
@@ -529,6 +554,15 @@ static int32_t osi_task_create(void *func, const char *name, uint32_t stack_dept
 
 static void osi_task_delete(void *task_handle) {
     rtos_task_delete((tcb_t *)task_handle);
+}
+
+int bsp_osi_task_create(void *func, const char *name, uint32_t stack_depth,
+                        void *param, uint32_t prio, void *task_handle) {
+    return (int)osi_task_create_pinned(func, name, stack_depth, param, prio, task_handle, 0);
+}
+
+void bsp_osi_task_delete(void *task_handle) {
+    osi_task_delete(task_handle);
 }
 
 static void osi_task_delay(uint32_t tick) { rtos_delay(tick ? tick : 1U); }
@@ -660,6 +694,25 @@ static void osi_phy_disable(void) {
     phy_close_rf();
     phy_xpd_tsens();
     s_phy_enabled = false;
+}
+
+extern void bt_bb_v2_init_cmplx(uint8_t print_version);
+
+// Shared Modem/PHY/BT-Clock bring-up for ESP32-C6 BLE 5.3 Controller
+void bsp_modem_phy_bt_enable(void) {
+    osi_phy_enable();
+    // Enable BT MAC, BT APB, BLE Timer, Modem Security & ETM clocks
+    MODEM_SYSCON_CLK_POWER_ST_REG |= 0x00060000UL; // BT_ST_MAP = 6 (ACTIVE | MODEM)
+    MODEM_SYSCON_CLK_CONF_REG     |= (1UL << 22) | (0x1FUL << 25) | (1UL << 30);
+    MODEM_SYSCON_CLK_CONF1_REG    |= (1UL << 17) | (1UL << 18);
+    // Select Main 40 MHz XTAL / 400 = 100 kHz for BLE LP Timer (0x600AF004)
+    *(volatile uint32_t *)0x600AF004UL = (1UL << 2) | (399UL << 4);
+    MODEM_LPCON_CLK_CONF_REG      |= (1UL << 1) | (1UL << 3); // COEX | LP_TIMER
+    // Pulse BT MAC / BT BB / BLE Timer resets cleanly
+    uint32_t bt_rst = (1UL << 15) | (1UL << 16) | (1UL << 17) | (1UL << 18) | (1UL << 30);
+    MODEM_SYSCON_RST_CONF_REG     |= bt_rst;
+    MODEM_SYSCON_RST_CONF_REG     &= ~bt_rst;
+    bt_bb_v2_init_cmplx(0);
 }
 
 static void osi_noop(void) {}

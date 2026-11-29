@@ -75,7 +75,7 @@ Measured from our current Phase 9 `zen_rtos_esp32c6_wifi.elf` build and live har
 
 ## 4. Phased Implementation Plan & Priority
 
-### Phase B1: Blob Fetch, BLE OSI/NPL Adapter & VHCI Bring-Up (`bsp/esp32c6/ble_osi.c`)
+### Phase B1: Blob Fetch, BLE OSI/NPL Adapter & VHCI Bring-Up (`bsp/esp32c6/ble_osi.c`) — Completed
 **Goal:** Boot the ESP32-C6 BLE 5.3 Controller alongside Wi-Fi 6 and exchange raw HCI `Reset` & `Read_BD_ADDR` commands.
 
 1. **Blob Script Update (`scripts/fetch_esp32c6_wifi_blobs.sh` & `bsp/esp32c6/link_wifi.ld`)**:
