@@ -1,0 +1,466 @@
+// ZenKV: Freestanding Dual-Bank Wear-Leveled CRC-32 Key-Value NVS in Zen-C
+// 100% static memory, power-loss safe append-only log with automatic A/B compaction.
+
+extern fn bsp_flash_erase_sector(addr: u32) -> i32;
+extern fn bsp_flash_write(addr: u32, src: u8*, len: u32) -> i32;
+extern fn bsp_flash_read(addr: u32, dst: u8*, len: u32) -> i32;
+
+// Unique KV_ prefix constants
+def KV_BANK0_ADDR: u32    = 0x3E0000;
+def KV_BANK1_ADDR: u32    = 0x3F0000;
+def KV_BANK_SIZE: u32     = 65536;
+def KV_SECTOR_SIZE: u32   = 4096;
+def KV_BANK_HDR_SZ: u32   = 16;
+def KV_BANK_MAGIC: u32    = 0x5A4B5631; // "ZKV1"
+def KV_REC_MAGIC: u16     = 0x5A4B;     // "ZK"
+def KV_FLAG_SET: u8       = 0x01;
+def KV_FLAG_DEL: u8       = 0x02;
+def KV_MAX_KEYS: u32      = 32;
+def KV_MAX_KEY_LEN: u32   = 31;
+def KV_MAX_VAL_LEN: u32   = 256;
+
+struct KvIndexEntry {
+    valid: bool;
+    key: char[32];
+    val_addr: u32;
+    vlen: u16;
+}
+
+let g_kv_inited: bool     = false;
+let g_kv_bank: u32        = 0;
+let g_kv_gen: u32         = 0;
+let g_kv_cursor: u32      = 16;
+let g_kv_tbl: KvIndexEntry[32];
+let g_kv_io_buf: u8[320]; // Static record encode/decode staging buffer
+
+// Standard IEEE 802.3 CRC-32 (polynomial 0xEDB88320, tableless for small flash footprint)
+fn kv_crc32(data: u8*, len: u32) -> u32 {
+    let crc: u32 = 0xFFFFFFFF;
+    let i: u32 = 0;
+    while i < len {
+        crc = crc ^ (u32)data[i];
+        let b: u32 = 0;
+        while b < 8 {
+            if (crc & (u32)1) != 0 {
+                crc = (crc >> 1) ^ (u32)0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return crc ^ (u32)0xFFFFFFFF;
+}
+
+fn kv_rd16(p: u8*) -> u16 {
+    return (u16)p[0] | ((u16)p[1] << 8);
+}
+
+fn kv_wr16(p: u8*, v: u16) {
+    p[0] = (u8)(v & (u16)0xFF);
+    p[1] = (u8)((v >> 8) & (u16)0xFF);
+}
+
+fn kv_rd32(p: u8*) -> u32 {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+fn kv_wr32(p: u8*, v: u32) {
+    p[0] = (u8)(v & (u32)0xFF);
+    p[1] = (u8)((v >> 8) & (u32)0xFF);
+    p[2] = (u8)((v >> 16) & (u32)0xFF);
+    p[3] = (u8)((v >> 24) & (u32)0xFF);
+}
+
+fn kv_bank_base(bank: u32) -> u32 {
+    if bank == 0 { return KV_BANK0_ADDR; }
+    return KV_BANK1_ADDR;
+}
+
+fn kv_streq(a: char*, b: char*) -> bool {
+    let i: u32 = 0;
+    while a[i] != '\0' && b[i] != '\0' {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+fn kv_strlen(s: char*) -> u32 {
+    if s == (char*)0 { return 0; }
+    let n: u32 = 0;
+    while s[n] != '\0' && n < 64 { n = n + 1; }
+    return n;
+}
+
+fn kv_clear_index() {
+    let i: u32 = 0;
+    while i < KV_MAX_KEYS {
+        g_kv_tbl[i].valid = false;
+        g_kv_tbl[i].key[0] = '\0';
+        g_kv_tbl[i].val_addr = 0;
+        g_kv_tbl[i].vlen = (u16)0;
+        i = i + 1;
+    }
+}
+
+fn kv_find_slot(key: char*) -> i32 {
+    let i: u32 = 0;
+    while i < KV_MAX_KEYS {
+        if g_kv_tbl[i].valid && kv_streq(&g_kv_tbl[i].key[0], key) {
+            return (i32)i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn kv_index_upsert(key: char*, val_addr: u32, vlen: u16) {
+    let idx: i32 = kv_find_slot(key);
+    if idx < 0 {
+        let i: u32 = 0;
+        while i < KV_MAX_KEYS {
+            if !g_kv_tbl[i].valid {
+                idx = (i32)i;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    if idx < 0 { return; }
+    g_kv_tbl[idx].valid = true;
+    let k: u32 = 0;
+    while key[k] != '\0' && k < KV_MAX_KEY_LEN {
+        g_kv_tbl[idx].key[k] = key[k];
+        k = k + 1;
+    }
+    g_kv_tbl[idx].key[k] = '\0';
+    g_kv_tbl[idx].val_addr = val_addr;
+    g_kv_tbl[idx].vlen = vlen;
+}
+
+fn kv_index_remove(key: char*) {
+    let idx: i32 = kv_find_slot(key);
+    if idx >= 0 {
+        g_kv_tbl[idx].valid = false;
+    }
+}
+
+fn kv_erase_bank(bank: u32) -> i32 {
+    let base: u32 = kv_bank_base(bank);
+    let off: u32 = 0;
+    while off < KV_BANK_SIZE {
+        let rc: i32 = bsp_flash_erase_sector(base + off);
+        if rc != 0 { return rc; }
+        off = off + KV_SECTOR_SIZE;
+    }
+    return 0;
+}
+
+fn kv_write_bank_hdr(bank: u32, gen: u32) -> i32 {
+    let hdr: u8[16];
+    kv_wr32(&hdr[0], KV_BANK_MAGIC);
+    kv_wr32(&hdr[4], gen);
+    kv_wr32(&hdr[8], (u32)0);
+    let crc: u32 = kv_crc32(&hdr[0], (u32)12);
+    kv_wr32(&hdr[12], crc);
+    return bsp_flash_write(kv_bank_base(bank), &hdr[0], (u32)16);
+}
+
+fn kv_check_bank_hdr(bank: u32, out_gen: u32*) -> bool {
+    let hdr: u8[16];
+    if bsp_flash_read(kv_bank_base(bank), &hdr[0], (u32)16) != 0 {
+        return false;
+    }
+    if kv_rd32(&hdr[0]) != KV_BANK_MAGIC {
+        return false;
+    }
+    let crc: u32 = kv_crc32(&hdr[0], (u32)12);
+    if crc != kv_rd32(&hdr[12]) {
+        return false;
+    }
+    if out_gen != (u32*)0 {
+        *out_gen = kv_rd32(&hdr[4]);
+    }
+    return true;
+}
+
+fn kv_rec_aligned_size(klen: u32, vlen: u32) -> u32 {
+    let body: u32 = 8 + klen + vlen;
+    let aligned_body: u32 = (body + 3) & ~(u32)3;
+    return aligned_body + 4; // +4 bytes CRC-32
+}
+
+fn kv_scan_bank(bank: u32) {
+    kv_clear_index();
+    let base: u32 = kv_bank_base(bank);
+    let off: u32 = KV_BANK_HDR_SZ;
+
+    while off + 12 <= KV_BANK_SIZE {
+        let rh: u8[8];
+        if bsp_flash_read(base + off, &rh[0], (u32)8) != 0 { break; }
+        let magic: u16 = kv_rd16(&rh[0]);
+        if magic == (u16)0xFFFF {
+            break; // Reached erased tail
+        }
+        if magic != KV_REC_MAGIC {
+            // Corrupt/torn header -> stop scanning at next 4-byte boundary safely
+            off = off + 4;
+            continue;
+        }
+        let flags: u8 = rh[2];
+        let klen: u32 = (u32)rh[3];
+        let vlen: u32 = (u32)kv_rd16(&rh[4]);
+        if klen == 0 || klen > KV_MAX_KEY_LEN || vlen > KV_MAX_VAL_LEN {
+            off = off + 4;
+            continue;
+        }
+        let rsz: u32 = kv_rec_aligned_size(klen, vlen);
+        if off + rsz > KV_BANK_SIZE || rsz > (u32)320 {
+            break;
+        }
+        if bsp_flash_read(base + off, &g_kv_io_buf[0], rsz) != 0 {
+            break;
+        }
+        let calc_crc: u32 = kv_crc32(&g_kv_io_buf[0], rsz - 4);
+        let stored_crc: u32 = kv_rd32(&g_kv_io_buf[rsz - 4]);
+        if calc_crc == stored_crc {
+            let kbuf: char[32];
+            let k: u32 = 0;
+            while k < klen {
+                kbuf[k] = (char)g_kv_io_buf[8 + k];
+                k = k + 1;
+            }
+            kbuf[klen] = '\0';
+            if flags == KV_FLAG_SET {
+                kv_index_upsert(&kbuf[0], base + off + 8 + klen, (u16)vlen);
+            } else if flags == KV_FLAG_DEL {
+                kv_index_remove(&kbuf[0]);
+            }
+        }
+        off = off + rsz;
+    }
+    g_kv_cursor = off;
+}
+
+fn kv_append_raw(bank: u32, cursor: u32*, flags: u8, key: char*, klen: u32, val: u8*, vlen: u32) -> i32 {
+    let rsz: u32 = kv_rec_aligned_size(klen, vlen);
+    if (*cursor) + rsz > KV_BANK_SIZE || rsz > (u32)320 {
+        return -1;
+    }
+    let i: u32 = 0;
+    while i < rsz { g_kv_io_buf[i] = (u8)0xFF; i = i + 1; }
+    kv_wr16(&g_kv_io_buf[0], KV_REC_MAGIC);
+    g_kv_io_buf[2] = flags;
+    g_kv_io_buf[3] = (u8)klen;
+    kv_wr16(&g_kv_io_buf[4], (u16)vlen);
+    kv_wr16(&g_kv_io_buf[6], (u16)0);
+    i = 0;
+    while i < klen {
+        g_kv_io_buf[8 + i] = (u8)key[i];
+        i = i + 1;
+    }
+    i = 0;
+    while i < vlen {
+        g_kv_io_buf[8 + klen + i] = val[i];
+        i = i + 1;
+    }
+    let crc: u32 = kv_crc32(&g_kv_io_buf[0], rsz - 4);
+    kv_wr32(&g_kv_io_buf[rsz - 4], crc);
+
+    let dest: u32 = kv_bank_base(bank) + (*cursor);
+    let rc: i32 = bsp_flash_write(dest, &g_kv_io_buf[0], rsz);
+    if rc != 0 { return rc; }
+    *cursor = (*cursor) + rsz;
+    return 0;
+}
+
+// Wear-leveled A/B bank compaction when active bank is full
+fn kv_compact() -> i32 {
+    let new_bank: u32 = 1 - g_kv_bank;
+    let new_gen: u32  = g_kv_gen + 1;
+    let rc: i32 = kv_erase_bank(new_bank);
+    if rc != 0 { return rc; }
+
+    let new_cur: u32 = KV_BANK_HDR_SZ;
+    let vbuf: u8[260];
+    let i: u32 = 0;
+    while i < KV_MAX_KEYS {
+        if g_kv_tbl[i].valid {
+            let vlen: u32 = (u32)g_kv_tbl[i].vlen;
+            if vlen > 0 {
+                if bsp_flash_read(g_kv_tbl[i].val_addr, &vbuf[0], vlen) != 0 {
+                    return -2;
+                }
+            }
+            let klen: u32 = kv_strlen(&g_kv_tbl[i].key[0]);
+            let val_off: u32 = kv_bank_base(new_bank) + new_cur + 8 + klen;
+            if kv_append_raw(new_bank, &new_cur, KV_FLAG_SET, &g_kv_tbl[i].key[0], klen, &vbuf[0], vlen) != 0 {
+                return -3;
+            }
+            g_kv_tbl[i].val_addr = val_off;
+        }
+        i = i + 1;
+    }
+
+    // Commit new bank header atomically, then erase old bank
+    rc = kv_write_bank_hdr(new_bank, new_gen);
+    if rc != 0 { return rc; }
+    let old_bank: u32 = g_kv_bank;
+    g_kv_bank   = new_bank;
+    g_kv_gen    = new_gen;
+    g_kv_cursor = new_cur;
+    let _e: i32 = kv_erase_bank(old_bank);
+    return 0;
+}
+
+// ===========================================================================
+// Public ZenKV API
+// ===========================================================================
+@used
+fn zen_kv_format() -> i32 {
+    kv_clear_index();
+    let rc0: i32 = kv_erase_bank((u32)0);
+    if rc0 != 0 { return rc0; }
+    let _rc1: i32 = kv_erase_bank((u32)1);
+    let rch: i32 = kv_write_bank_hdr((u32)0, (u32)1);
+    if rch != 0 { return rch; }
+    g_kv_bank   = 0;
+    g_kv_gen    = 1;
+    g_kv_cursor = KV_BANK_HDR_SZ;
+    g_kv_inited = true;
+    return 0;
+}
+
+@used
+fn zen_kv_init() -> i32 {
+    let gen0: u32 = 0;
+    let gen1: u32 = 0;
+    let ok0: bool = kv_check_bank_hdr((u32)0, &gen0);
+    let ok1: bool = kv_check_bank_hdr((u32)1, &gen1);
+
+    if !ok0 && !ok1 {
+        return zen_kv_format();
+    }
+    if ok0 && (!ok1 || gen0 >= gen1) {
+        g_kv_bank = 0;
+        g_kv_gen  = gen0;
+    } else {
+        g_kv_bank = 1;
+        g_kv_gen  = gen1;
+    }
+    kv_scan_bank(g_kv_bank);
+    g_kv_inited = true;
+    return 0;
+}
+
+@used
+fn zen_kv_set(key: char*, val: u8*, len: u16) -> i32 {
+    if !g_kv_inited {
+        let rc: i32 = zen_kv_init();
+        if rc != 0 { return rc; }
+    }
+    let klen: u32 = kv_strlen(key);
+    if klen == 0 || klen > KV_MAX_KEY_LEN || (u32)len > KV_MAX_VAL_LEN {
+        return -1;
+    }
+    if len > 0 && val == (u8*)0 { return -1; }
+
+    let rsz: u32 = kv_rec_aligned_size(klen, (u32)len);
+    if g_kv_cursor + rsz > KV_BANK_SIZE {
+        let crc: i32 = kv_compact();
+        if crc != 0 { return crc; }
+    }
+    let val_addr: u32 = kv_bank_base(g_kv_bank) + g_kv_cursor + 8 + klen;
+    let rc: i32 = kv_append_raw(g_kv_bank, &g_kv_cursor, KV_FLAG_SET, key, klen, val, (u32)len);
+    if rc != 0 { return rc; }
+    kv_index_upsert(key, val_addr, len);
+    return 0;
+}
+
+@used
+fn zen_kv_get(key: char*, out: u8*, cap: u16) -> i32 {
+    if !g_kv_inited {
+        let rc: i32 = zen_kv_init();
+        if rc != 0 { return rc; }
+    }
+    let idx: i32 = kv_find_slot(key);
+    if idx < 0 { return -1; }
+    let vlen: u16 = g_kv_tbl[idx].vlen;
+    let n: u16 = vlen;
+    if n > cap { n = cap; }
+    if n > 0 && out != (u8*)0 {
+        if bsp_flash_read(g_kv_tbl[idx].val_addr, out, (u32)n) != 0 {
+            return -2;
+        }
+    }
+    return (i32)n;
+}
+
+@used
+fn zen_kv_del(key: char*) -> i32 {
+    if !g_kv_inited {
+        let rc: i32 = zen_kv_init();
+        if rc != 0 { return rc; }
+    }
+    let idx: i32 = kv_find_slot(key);
+    if idx < 0 { return -1; }
+    let klen: u32 = kv_strlen(key);
+    let rsz: u32 = kv_rec_aligned_size(klen, (u32)0);
+    if g_kv_cursor + rsz > KV_BANK_SIZE {
+        let crc: i32 = kv_compact();
+        if crc != 0 { return crc; }
+    }
+    let rc: i32 = kv_append_raw(g_kv_bank, &g_kv_cursor, KV_FLAG_DEL, key, klen, (u8*)0, (u32)0);
+    if rc != 0 { return rc; }
+    kv_index_remove(key);
+    return 0;
+}
+
+@used
+fn zen_kv_count() -> u32 {
+    if !g_kv_inited { let _r: i32 = zen_kv_init(); }
+    let c: u32 = 0;
+    let i: u32 = 0;
+    while i < KV_MAX_KEYS {
+        if g_kv_tbl[i].valid { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+@used
+fn zen_kv_get_key_at(idx: u32, out_key: char*, cap: usize, out_vlen: u16*) -> bool {
+    if !g_kv_inited { let _r: i32 = zen_kv_init(); }
+    let seen: u32 = 0;
+    let i: u32 = 0;
+    while i < KV_MAX_KEYS {
+        if g_kv_tbl[i].valid {
+            if seen == idx {
+                if out_key != (char*)0 && cap > 0 {
+                    let k: usize = 0;
+                    while g_kv_tbl[i].key[k] != '\0' && (k + 1) < cap {
+                        out_key[k] = g_kv_tbl[i].key[k];
+                        k = k + 1;
+                    }
+                    out_key[k] = '\0';
+                }
+                if out_vlen != (u16*)0 { *out_vlen = g_kv_tbl[i].vlen; }
+                return true;
+            }
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+@used
+fn zen_kv_used_bytes() -> u32 { return g_kv_cursor; }
+
+@used
+fn zen_kv_active_bank() -> u32 { return g_kv_bank; }
+
+@used
+fn zen_kv_generation() -> u32 { return g_kv_gen; }

@@ -15,6 +15,7 @@
 #include "zen_tls_crypto.h"
 #include "zen_tls.h"
 #include "zen_ble.h"
+#include "zen_storage.h"
 
 static uint32_t g_test_led_toggles = 0;
 void bsp_uart_puts(const char *s) { (void)s; }
@@ -2227,6 +2228,106 @@ static void test_zen_ble_central_and_gatt_client(void) {
     printf("          ZenBLE GAP Central & GATT Client verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 28: ZenKV Dual-Bank Wear-Leveled NVS & ZenFS Flash Filesystem
+// -------------------------------------------------------------------------
+#define MOCK_FLASH_BASE 0x300000UL
+#define MOCK_FLASH_SIZE 0x100000UL // 1 MB (0x300000..0x3FFFFF)
+static uint8_t g_mock_flash[MOCK_FLASH_SIZE];
+
+int32_t bsp_flash_erase_sector(uint32_t addr) {
+    if (addr < MOCK_FLASH_BASE || (addr + 4096UL) > (MOCK_FLASH_BASE + MOCK_FLASH_SIZE)) return -1;
+    if ((addr & 4095UL) != 0UL) return -1;
+    memset(&g_mock_flash[addr - MOCK_FLASH_BASE], 0xFF, 4096UL);
+    return 0;
+}
+
+int32_t bsp_flash_write(uint32_t addr, const uint8_t *src, uint32_t len) {
+    if (!src || addr < MOCK_FLASH_BASE || (addr + len) > (MOCK_FLASH_BASE + MOCK_FLASH_SIZE)) return -1;
+    // Enforce real NOR flash semantics: writing can only clear 1-bits to 0-bits
+    uint32_t off = addr - MOCK_FLASH_BASE;
+    for (uint32_t i = 0; i < len; i++) {
+        g_mock_flash[off + i] &= src[i];
+    }
+    return 0;
+}
+
+int32_t bsp_flash_read(uint32_t addr, uint8_t *dst, uint32_t len) {
+    if (!dst || addr < MOCK_FLASH_BASE || (addr + len) > (MOCK_FLASH_BASE + MOCK_FLASH_SIZE)) return -1;
+    memcpy(dst, &g_mock_flash[addr - MOCK_FLASH_BASE], len);
+    return 0;
+}
+
+static void test_zen_kv_and_zen_fs(void) {
+    printf("[TEST 28] Verifying ZenKV dual-bank NVS compaction/CRC-32 & ZenFS...\n");
+    memset(g_mock_flash, 0xFF, sizeof(g_mock_flash));
+
+    // 1. Auto-format on blank NOR flash
+    assert(zen_kv_init() == 0);
+    assert(zen_kv_active_bank() == 0);
+    assert(zen_kv_generation() == 1);
+    assert(zen_kv_count() == 0);
+
+    // 2. Set, overwrite, delete & remount persistence
+    assert(zen_kv_set("wifi.ssid", (const uint8_t *)"Actiontec-2.4G", 14) == 0);
+    assert(zen_kv_set("wifi.pass", (const uint8_t *)"secret123", 9) == 0);
+    assert(zen_kv_set("temp.key",  (const uint8_t *)"ephemeral", 9) == 0);
+    assert(zen_kv_set("wifi.pass", (const uint8_t *)"newpass456", 10) == 0);
+    assert(zen_kv_del("temp.key") == 0);
+    assert(zen_kv_count() == 2);
+
+    // Simulate power-loss torn write at tail of Bank 0
+    uint32_t tail = zen_kv_used_bytes();
+    uint8_t torn[16] = { 0x4B, 0x5A, 0x01, 0x04, 0x04, 0x00, 0x00, 0x00, 'b','a','d','!', 'x','y','z','!' };
+    bsp_flash_write(ZEN_FLASH_KV_BANK0 + tail, torn, sizeof(torn));
+
+    // Remount from flash -> torn record rejected by CRC-32, valid keys intact!
+    assert(zen_kv_init() == 0);
+    assert(zen_kv_count() == 2);
+    uint8_t vbuf[64];
+    int32_t vn = zen_kv_get("wifi.pass", vbuf, sizeof(vbuf));
+    assert(vn == 10 && memcmp(vbuf, "newpass456", 10) == 0);
+    assert(zen_kv_get("temp.key", vbuf, sizeof(vbuf)) < 0);
+    assert(zen_kv_get("bad!", vbuf, sizeof(vbuf)) < 0);
+
+    // 3. Force automatic A/B bank compaction (fill Bank 0 > 64 KB)
+    uint8_t payload[200];
+    memset(payload, 'A', sizeof(payload));
+    for (int i = 0; i < 320; i++) {
+        payload[0] = (uint8_t)('0' + (i % 10));
+        assert(zen_kv_set("churn", payload, sizeof(payload)) == 0);
+    }
+    assert(zen_kv_active_bank() == 1);
+    assert(zen_kv_generation() == 2);
+    assert(zen_kv_count() == 3);
+    vn = zen_kv_get("wifi.ssid", vbuf, sizeof(vbuf));
+    assert(vn == 14 && memcmp(vbuf, "Actiontec-2.4G", 14) == 0);
+
+    // 4. ZenFS write, read, remount, CRC-32 corruption rejection, remove
+    assert(zen_fs_init() == 0);
+    assert(zen_fs_count() == 0);
+    const char *doc = "ZenRTOS Flash File OK!";
+    assert(zen_fs_write("config.txt", (const uint8_t *)doc, (uint32_t)strlen(doc)) == (int32_t)strlen(doc));
+    assert(zen_fs_count() == 1);
+    assert(zen_fs_init() == 0); // Remount from NOR flash
+    assert(zen_fs_count() == 1);
+    uint8_t fbuf[64];
+    int32_t fn = zen_fs_read("config.txt", fbuf, sizeof(fbuf));
+    assert(fn == (int32_t)strlen(doc) && memcmp(fbuf, doc, strlen(doc)) == 0);
+
+    // Flip 1 bit in flash payload -> remount must reject corrupted file via CRC-32
+    g_mock_flash[0x0000 + 64] ^= 0x01;
+    assert(zen_fs_init() == 0);
+    assert(zen_fs_count() == 0);
+
+    // Re-write and cleanly remove
+    assert(zen_fs_write("log.txt", (const uint8_t *)"hello", 5) == 5);
+    assert(zen_fs_remove("log.txt") == 0);
+    assert(zen_fs_count() == 0);
+
+    printf("          ZenKV wear-leveled compaction/CRC-32 & ZenFS verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -2259,9 +2360,10 @@ int main(void) {
     test_zen_ble_hci_gap_scan_and_adv();
     test_zen_ble_gatt_server_and_nus();
     test_zen_ble_central_and_gatt_client();
+    test_zen_kv_and_zen_fs();
 
     printf("====================================================\n");
-    printf("  ALL 27 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 28 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }

@@ -1,0 +1,272 @@
+// ZenFS: Freestanding CRC-32 Sector-Based Flash Filesystem in Zen-C
+// 32 file slots x 4 KB sector (up to 4,032 B per file) in 0x300000..0x31FFFF.
+// Zero heap allocation, zero fragmentation, power-loss safe CRC-32 headers.
+
+extern fn bsp_flash_erase_sector(addr: u32) -> i32;
+extern fn bsp_flash_write(addr: u32, src: u8*, len: u32) -> i32;
+extern fn bsp_flash_read(addr: u32, dst: u8*, len: u32) -> i32;
+
+// Unique ZFS_ prefix constants
+def ZFS_BASE_ADDR: u32    = 0x300000;
+def ZFS_SECTOR_SZ: u32    = 4096;
+def ZFS_HDR_SZ: u32       = 64;
+def ZFS_MAX_DATA: u32     = 4032;
+def ZFS_MAX_FILES: u32    = 32;
+def ZFS_MAGIC: u32        = 0x5A465331; // "ZFS1"
+
+struct ZfsSlot {
+    valid: bool;
+    size: u32;
+    name: char[48];
+}
+
+let g_zfs_inited: bool = false;
+let g_zfs_tbl: ZfsSlot[32];
+
+fn zfs_crc32_update(crc_in: u32, data: u8*, len: u32) -> u32 {
+    let crc: u32 = crc_in;
+    let i: u32 = 0;
+    while i < len {
+        crc = crc ^ (u32)data[i];
+        let b: u32 = 0;
+        while b < 8 {
+            if (crc & (u32)1) != 0 {
+                crc = (crc >> 1) ^ (u32)0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+fn zfs_rd32(p: u8*) -> u32 {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+fn zfs_wr32(p: u8*, v: u32) {
+    p[0] = (u8)(v & (u32)0xFF);
+    p[1] = (u8)((v >> 8) & (u32)0xFF);
+    p[2] = (u8)((v >> 16) & (u32)0xFF);
+    p[3] = (u8)((v >> 24) & (u32)0xFF);
+}
+
+fn zfs_streq(a: char*, b: char*) -> bool {
+    let i: u32 = 0;
+    while a[i] != '\0' && b[i] != '\0' {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+fn zfs_slot_addr(slot: u32) -> u32 {
+    return ZFS_BASE_ADDR + (slot * ZFS_SECTOR_SZ);
+}
+
+fn zfs_find_slot(name: char*) -> i32 {
+    let i: u32 = 0;
+    while i < ZFS_MAX_FILES {
+        if g_zfs_tbl[i].valid && zfs_streq(&g_zfs_tbl[i].name[0], name) {
+            return (i32)i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+@used
+fn zen_fs_init() -> i32 {
+    let hdr: u8[64];
+    let chunk: u8[128];
+    let i: u32 = 0;
+    while i < ZFS_MAX_FILES {
+        g_zfs_tbl[i].valid = false;
+        g_zfs_tbl[i].size = 0;
+        g_zfs_tbl[i].name[0] = '\0';
+
+        let addr: u32 = zfs_slot_addr(i);
+        if bsp_flash_read(addr, &hdr[0], ZFS_HDR_SZ) == 0 {
+            if zfs_rd32(&hdr[0]) == ZFS_MAGIC {
+                let fsz: u32 = zfs_rd32(&hdr[4]);
+                let stored_crc: u32 = zfs_rd32(&hdr[8]);
+                if fsz <= ZFS_MAX_DATA && hdr[12] != (u8)0 && hdr[12] != (u8)0xFF {
+                    // Verify CRC-32 across name[48] + payload[fsz]
+                    let crc: u32 = (u32)0xFFFFFFFF;
+                    crc = zfs_crc32_update(crc, &hdr[12], (u32)48);
+                    let off: u32 = 0;
+                    let rd_ok: bool = true;
+                    while off < fsz {
+                        let step: u32 = fsz - off;
+                        if step > 128 { step = 128; }
+                        if bsp_flash_read(addr + ZFS_HDR_SZ + off, &chunk[0], step) != 0 {
+                            rd_ok = false;
+                            break;
+                        }
+                        crc = zfs_crc32_update(crc, &chunk[0], step);
+                        off = off + step;
+                    }
+                    crc = crc ^ (u32)0xFFFFFFFF;
+                    if rd_ok && crc == stored_crc {
+                        g_zfs_tbl[i].valid = true;
+                        g_zfs_tbl[i].size = fsz;
+                        let k: u32 = 0;
+                        while k < 47 && hdr[12 + k] != (u8)0 {
+                            g_zfs_tbl[i].name[k] = (char)hdr[12 + k];
+                            k = k + 1;
+                        }
+                        g_zfs_tbl[i].name[k] = '\0';
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    g_zfs_inited = true;
+    return 0;
+}
+
+@used
+fn zen_fs_format() -> i32 {
+    let i: u32 = 0;
+    while i < ZFS_MAX_FILES {
+        let rc: i32 = bsp_flash_erase_sector(zfs_slot_addr(i));
+        if rc != 0 { return rc; }
+        g_zfs_tbl[i].valid = false;
+        g_zfs_tbl[i].size = 0;
+        g_zfs_tbl[i].name[0] = '\0';
+        i = i + 1;
+    }
+    g_zfs_inited = true;
+    return 0;
+}
+
+@used
+fn zen_fs_write(name: char*, data: u8*, len: u32) -> i32 {
+    if !g_zfs_inited { let _r: i32 = zen_fs_init(); }
+    if name == (char*)0 || name[0] == '\0' || len > ZFS_MAX_DATA { return -1; }
+    if len > 0 && data == (u8*)0 { return -1; }
+
+    let slot: i32 = zfs_find_slot(name);
+    if slot < 0 {
+        let i: u32 = 0;
+        while i < ZFS_MAX_FILES {
+            if !g_zfs_tbl[i].valid {
+                slot = (i32)i;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    if slot < 0 { return -2; } // FS full
+
+    let addr: u32 = zfs_slot_addr((u32)slot);
+    let rc: i32 = bsp_flash_erase_sector(addr);
+    if rc != 0 { return rc; }
+
+    let hdr: u8[64];
+    let i: u32 = 0;
+    while i < 64 { hdr[i] = (u8)0; i = i + 1; }
+    zfs_wr32(&hdr[0], ZFS_MAGIC);
+    zfs_wr32(&hdr[4], len);
+    let k: u32 = 0;
+    while name[k] != '\0' && k < 47 {
+        hdr[12 + k] = (u8)name[k];
+        k = k + 1;
+    }
+    hdr[12 + k] = (u8)0;
+
+    let crc: u32 = (u32)0xFFFFFFFF;
+    crc = zfs_crc32_update(crc, &hdr[12], (u32)48);
+    if len > 0 {
+        crc = zfs_crc32_update(crc, data, len);
+    }
+    crc = crc ^ (u32)0xFFFFFFFF;
+    zfs_wr32(&hdr[8], crc);
+
+    // Write payload first, then header (so torn payload write leaves magic 0xFFFFFFFF!)
+    if len > 0 {
+        rc = bsp_flash_write(addr + ZFS_HDR_SZ, data, len);
+        if rc != 0 { return rc; }
+    }
+    rc = bsp_flash_write(addr, &hdr[0], ZFS_HDR_SZ);
+    if rc != 0 { return rc; }
+
+    g_zfs_tbl[slot].valid = true;
+    g_zfs_tbl[slot].size = len;
+    k = 0;
+    while name[k] != '\0' && k < 47 {
+        g_zfs_tbl[slot].name[k] = name[k];
+        k = k + 1;
+    }
+    g_zfs_tbl[slot].name[k] = '\0';
+    return (i32)len;
+}
+
+@used
+fn zen_fs_read(name: char*, out: u8*, cap: u32) -> i32 {
+    if !g_zfs_inited { let _r: i32 = zen_fs_init(); }
+    let slot: i32 = zfs_find_slot(name);
+    if slot < 0 { return -1; }
+    let n: u32 = g_zfs_tbl[slot].size;
+    if n > cap { n = cap; }
+    if n > 0 && out != (u8*)0 {
+        if bsp_flash_read(zfs_slot_addr((u32)slot) + ZFS_HDR_SZ, out, n) != 0 {
+            return -2;
+        }
+    }
+    return (i32)n;
+}
+
+@used
+fn zen_fs_remove(name: char*) -> i32 {
+    if !g_zfs_inited { let _r: i32 = zen_fs_init(); }
+    let slot: i32 = zfs_find_slot(name);
+    if slot < 0 { return -1; }
+    let rc: i32 = bsp_flash_erase_sector(zfs_slot_addr((u32)slot));
+    if rc != 0 { return rc; }
+    g_zfs_tbl[slot].valid = false;
+    g_zfs_tbl[slot].size = 0;
+    g_zfs_tbl[slot].name[0] = '\0';
+    return 0;
+}
+
+@used
+fn zen_fs_count() -> u32 {
+    if !g_zfs_inited { let _r: i32 = zen_fs_init(); }
+    let c: u32 = 0;
+    let i: u32 = 0;
+    while i < ZFS_MAX_FILES {
+        if g_zfs_tbl[i].valid { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+@used
+fn zen_fs_get_entry(idx: u32, out_name: char*, cap: usize, out_size: u32*) -> bool {
+    if !g_zfs_inited { let _r: i32 = zen_fs_init(); }
+    let seen: u32 = 0;
+    let i: u32 = 0;
+    while i < ZFS_MAX_FILES {
+        if g_zfs_tbl[i].valid {
+            if seen == idx {
+                if out_name != (char*)0 && cap > 0 {
+                    let k: usize = 0;
+                    while g_zfs_tbl[i].name[k] != '\0' && (k + 1) < cap {
+                        out_name[k] = g_zfs_tbl[i].name[k];
+                        k = k + 1;
+                    }
+                    out_name[k] = '\0';
+                }
+                if out_size != (u32*)0 { *out_size = g_zfs_tbl[i].size; }
+                return true;
+            }
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}

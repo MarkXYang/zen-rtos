@@ -199,6 +199,26 @@ let g_ble_bridge_pending: bool = false;
 let g_ble_bridge_len: u16 = 0;
 let g_ble_bridge_buf: u8[128];
 
+// ZenKV & ZenFS Phase 10 Flash Storage API (storage/zen_kv.zc, storage/zen_fs.zc)
+extern fn zen_kv_init() -> i32;
+extern fn zen_kv_format() -> i32;
+extern fn zen_kv_set(key: char*, val: u8*, len: u16) -> i32;
+extern fn zen_kv_get(key: char*, out: u8*, cap: u16) -> i32;
+extern fn zen_kv_del(key: char*) -> i32;
+extern fn zen_kv_count() -> u32;
+extern fn zen_kv_get_key_at(idx: u32, out_key: char*, cap: usize, out_vlen: u16*) -> bool;
+extern fn zen_kv_used_bytes() -> u32;
+extern fn zen_kv_active_bank() -> u32;
+extern fn zen_kv_generation() -> u32;
+
+extern fn zen_fs_init() -> i32;
+extern fn zen_fs_format() -> i32;
+extern fn zen_fs_write(name: char*, data: u8*, len: u32) -> i32;
+extern fn zen_fs_read(name: char*, out: u8*, cap: u32) -> i32;
+extern fn zen_fs_remove(name: char*) -> i32;
+extern fn zen_fs_count() -> u32;
+extern fn zen_fs_get_entry(idx: u32, out_name: char*, cap: usize, out_size: u32*) -> bool;
+
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
 
@@ -2055,7 +2075,13 @@ fn cmd_ble(cmd: char*) {
         }
         bsp_uart_puts("[ble-prov] Connecting Wi-Fi to '");
         bsp_uart_puts(&g_ble_prov_ssid[0]);
-        bsp_uart_puts("'...\n");
+        bsp_uart_puts("' (and saving to ZenKV)...\n");
+        let sl: u16 = 0;
+        while g_ble_prov_ssid[sl] != '\0' && sl < (u16)32 { sl = sl + (u16)1; }
+        let pl: u16 = 0;
+        while g_ble_prov_pass[pl] != '\0' && pl < (u16)64 { pl = pl + (u16)1; }
+        let _s1: i32 = zen_kv_set("wifi.ssid", (u8*)&g_ble_prov_ssid[0], sl);
+        let _s2: i32 = zen_kv_set("wifi.pass", (u8*)&g_ble_prov_pass[0], pl);
         let err: i32 = wifi_drv_connect(&g_ble_prov_ssid[0], &g_ble_prov_pass[0]);
         if err == 0 {
             g_ble_prov_ready = false;
@@ -2319,9 +2345,222 @@ fn cmd_ble(cmd: char*) {
     bsp_uart_puts("Usage: ble [init | mac | scan [sec] | adv [on [name] | off] | connect <mac> | disconnect | gatt <cmd> | notify <msg> | prov | bridge <topic> [sec] | status]\n");
 }
 
+fn cmd_kv(cmd: char*) {
+    if wifi_starts_with(cmd, "kv stats") || cmd[2] == '\0' {
+        let cnt: u32 = zen_kv_count();
+        bsp_uart_puts("[kv] Keys  : ");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts(" / 32\n[kv] Bank  : ");
+        bsp_uart_putdec(zen_kv_active_bank());
+        bsp_uart_puts(" (gen=");
+        bsp_uart_putdec(zen_kv_generation());
+        bsp_uart_puts(", used=");
+        bsp_uart_putdec(zen_kv_used_bytes());
+        bsp_uart_puts(" / 65536 B)\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "kv format") {
+        if zen_kv_format() == 0 {
+            bsp_uart_puts("[kv] Dual-bank NVS formatted (0x3E0000..0x3FFFFF).\n");
+        } else {
+            bsp_uart_puts("[kv] Format failed.\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "kv list") {
+        let cnt: u32 = zen_kv_count();
+        bsp_uart_puts("[kv] Stored keys (");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts("):\n");
+        let i: u32 = 0;
+        while i < cnt {
+            let k: char[32];
+            let vlen: u16 = 0;
+            if zen_kv_get_key_at(i, &k[0], 32, &vlen) {
+                bsp_uart_puts("  ");
+                bsp_uart_puts(&k[0]);
+                bsp_uart_puts(" (");
+                bsp_uart_putdec((u32)vlen);
+                bsp_uart_puts(" B)\n");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "kv set ") {
+        let key: char[32];
+        if wifi_copy_token(&cmd[7], &key[0], 32) == 0 {
+            bsp_uart_puts("Usage: kv set <key> <value>\n");
+            return;
+        }
+        let val: char* = wifi_skip_token(&cmd[7]);
+        let vlen: u16 = 0;
+        while val[vlen] != '\0' && vlen < (u16)255 { vlen = vlen + (u16)1; }
+        let rc: i32 = zen_kv_set(&key[0], (u8*)val, vlen);
+        if rc == 0 {
+            bsp_uart_puts("[kv] Saved '");
+            bsp_uart_puts(&key[0]);
+            bsp_uart_puts("' (");
+            bsp_uart_putdec((u32)vlen);
+            bsp_uart_puts(" B)\n");
+        } else {
+            bsp_uart_puts("[kv] Set failed (err=");
+            wifi_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "kv get ") {
+        let key: char[32];
+        if wifi_copy_token(&cmd[7], &key[0], 32) == 0 {
+            bsp_uart_puts("Usage: kv get <key>\n");
+            return;
+        }
+        let vbuf: u8[256];
+        let n: i32 = zen_kv_get(&key[0], &vbuf[0], (u16)255);
+        if n < 0 {
+            bsp_uart_puts("[kv] Key not found.\n");
+            return;
+        }
+        bsp_uart_puts("[kv] ");
+        bsp_uart_puts(&key[0]);
+        bsp_uart_puts(" = ");
+        let i: i32 = 0;
+        while i < n {
+            let b: u8 = vbuf[i];
+            if b >= (u8)32 && b <= (u8)126 { bsp_uart_putc((char)b); } else { bsp_uart_putc('.'); }
+            i = i + 1;
+        }
+        bsp_uart_puts("\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "kv del ") {
+        let key: char[32];
+        if wifi_copy_token(&cmd[7], &key[0], 32) == 0 {
+            bsp_uart_puts("Usage: kv del <key>\n");
+            return;
+        }
+        if zen_kv_del(&key[0]) == 0 {
+            bsp_uart_puts("[kv] Deleted '");
+            bsp_uart_puts(&key[0]);
+            bsp_uart_puts("'.\n");
+        } else {
+            bsp_uart_puts("[kv] Key not found.\n");
+        }
+        return;
+    }
+    bsp_uart_puts("Usage: kv [set <k> <v> | get <k> | del <k> | list | stats | format]\n");
+}
+
+fn cmd_fs(cmd: char*) {
+    if wifi_starts_with(cmd, "fs ls") || cmd[2] == '\0' {
+        let cnt: u32 = zen_fs_count();
+        bsp_uart_puts("[fs] Files (");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts(" / 32):\n");
+        let i: u32 = 0;
+        while i < cnt {
+            let name: char[48];
+            let sz: u32 = 0;
+            if zen_fs_get_entry(i, &name[0], 48, &sz) {
+                bsp_uart_puts("  ");
+                bsp_uart_puts(&name[0]);
+                bsp_uart_puts("  (");
+                bsp_uart_putdec(sz);
+                bsp_uart_puts(" B)\n");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "fs df") {
+        let cnt: u32 = zen_fs_count();
+        bsp_uart_puts("[fs] Partition : 0x300000..0x31FFFF (128 KB, 32 x 4 KB slots)\n[fs] Used      : ");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts(" / 32 slots (");
+        bsp_uart_putdec(cnt * 4);
+        bsp_uart_puts(" KB)\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "fs format") {
+        if zen_fs_format() == 0 {
+            bsp_uart_puts("[fs] ZenFS formatted (32 sectors erased).\n");
+        } else {
+            bsp_uart_puts("[fs] Format failed.\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "fs write ") {
+        let name: char[48];
+        if wifi_copy_token(&cmd[9], &name[0], 48) == 0 {
+            bsp_uart_puts("Usage: fs write <name> <text>\n");
+            return;
+        }
+        let txt: char* = wifi_skip_token(&cmd[9]);
+        let tlen: u32 = 0;
+        while txt[tlen] != '\0' && tlen < 512 { tlen = tlen + 1; }
+        let n: i32 = zen_fs_write(&name[0], (u8*)txt, tlen);
+        if n >= 0 {
+            bsp_uart_puts("[fs] Wrote ");
+            bsp_uart_putdec((u32)n);
+            bsp_uart_puts(" B to '");
+            bsp_uart_puts(&name[0]);
+            bsp_uart_puts("'\n");
+        } else {
+            bsp_uart_puts("[fs] Write failed (err=");
+            wifi_put_i32(n);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "fs cat ") {
+        let name: char[48];
+        if wifi_copy_token(&cmd[7], &name[0], 48) == 0 {
+            bsp_uart_puts("Usage: fs cat <name>\n");
+            return;
+        }
+        let n: i32 = zen_fs_read(&name[0], &g_http_rx_buf[0], (u32)1023);
+        if n < 0 {
+            bsp_uart_puts("[fs] File not found.\n");
+            return;
+        }
+        let i: i32 = 0;
+        while i < n {
+            bsp_uart_putc((char)g_http_rx_buf[i]);
+            i = i + 1;
+        }
+        bsp_uart_puts("\n");
+        return;
+    }
+    if wifi_starts_with(cmd, "fs rm ") {
+        let name: char[48];
+        if wifi_copy_token(&cmd[6], &name[0], 48) == 0 {
+            bsp_uart_puts("Usage: fs rm <name>\n");
+            return;
+        }
+        if zen_fs_remove(&name[0]) == 0 {
+            bsp_uart_puts("[fs] Removed '");
+            bsp_uart_puts(&name[0]);
+            bsp_uart_puts("'\n");
+        } else {
+            bsp_uart_puts("[fs] File not found.\n");
+        }
+        return;
+    }
+    bsp_uart_puts("Usage: fs [ls | write <name> <text> | cat <name> | rm <name> | df | format]\n");
+}
+
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell
 @used
 fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if wifi_starts_with(cmd, "kv") && (cmd[2] == '\0' || cmd[2] == ' ') {
+        cmd_kv(cmd);
+        return true;
+    }
+    if wifi_starts_with(cmd, "fs") && (cmd[2] == '\0' || cmd[2] == ' ') {
+        cmd_fs(cmd);
+        return true;
+    }
     if wifi_starts_with(cmd, "ble") && (cmd[3] == '\0' || cmd[3] == ' ') {
         cmd_ble(cmd);
         return true;
@@ -2443,6 +2682,56 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             bsp_uart_puts("Scan complete. Total access points found: ");
             bsp_uart_putdec((u32)ap_num);
             bsp_uart_puts("\n");
+        }
+    } else if wifi_starts_with(cmd, "wifi save ") {
+        let arg: char* = &cmd[10];
+        let ssid_buf: char[33];
+        let pass_buf: char[65];
+        let si: u32 = 0;
+        while arg[si] != '\0' && arg[si] != ' ' && si < 32 {
+            ssid_buf[si] = arg[si];
+            si = si + 1;
+        }
+        ssid_buf[si] = '\0';
+        let pi: u32 = 0;
+        if arg[si] == ' ' {
+            let p: char* = &arg[si + 1];
+            while p[pi] != '\0' && pi < 64 {
+                pass_buf[pi] = p[pi];
+                pi = pi + 1;
+            }
+        }
+        pass_buf[pi] = '\0';
+        if si == 0 {
+            bsp_uart_puts("Usage: wifi save <ssid> [pass]\n");
+        } else if zen_kv_set("wifi.ssid", (u8*)&ssid_buf[0], (u16)si) == 0 &&
+                  zen_kv_set("wifi.pass", (u8*)&pass_buf[0], (u16)pi) == 0 {
+            bsp_uart_puts("[wifi] Saved credentials for '");
+            bsp_uart_puts(&ssid_buf[0]);
+            bsp_uart_puts("' to ZenKV NVS (run 'wifi connect' with no args to reconnect).\n");
+        } else {
+            bsp_uart_puts("[wifi] Failed to save credentials to ZenKV.\n");
+        }
+    } else if wifi_starts_with(cmd, "wifi connect") && cmd[12] == '\0' {
+        let ssid_buf: char[33];
+        let pass_buf: char[65];
+        let sn: i32 = zen_kv_get("wifi.ssid", (u8*)&ssid_buf[0], (u16)32);
+        if sn <= 0 {
+            bsp_uart_puts("[wifi] No saved SSID in ZenKV (use 'wifi save <ssid> <pass>' or 'wifi connect <ssid> <pass>').\n");
+        } else {
+            ssid_buf[sn] = '\0';
+            let pn: i32 = zen_kv_get("wifi.pass", (u8*)&pass_buf[0], (u16)64);
+            if pn < 0 { pn = 0; }
+            pass_buf[pn] = '\0';
+            bsp_uart_puts("Connecting to saved SSID '");
+            bsp_uart_puts(&ssid_buf[0]);
+            bsp_uart_puts("'...\n");
+            let err: i32 = wifi_drv_connect(&ssid_buf[0], &pass_buf[0]);
+            if err != 0 {
+                bsp_uart_puts("Wi-Fi connect error: ");
+                bsp_uart_putdec((u32)err);
+                bsp_uart_puts("\n");
+            }
         }
     } else if wifi_starts_with(cmd, "wifi connect ") {
         let arg: char* = &cmd[13];
