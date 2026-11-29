@@ -11,6 +11,7 @@ import "rtos.h" as rtos;
 extern fn bsp_uart_puts(s: char*);
 extern fn bsp_uart_putc(c: char);
 extern fn bsp_uart_putdec(val: u32);
+extern fn bsp_toggle_led();
 
 extern fn wifi_drv_read_mac(mac_out: u8*);
 extern fn wifi_drv_init() -> i32;
@@ -172,6 +173,18 @@ extern fn zen_ble_is_connected() -> bool;
 extern fn zen_ble_get_conn_handle() -> u16;
 extern fn zen_ble_get_peer_addr(out_addr: u8*);
 extern fn zen_ble_get_peer_addr_type() -> u8;
+
+// ZenBLE Phase B3 L2CAP + ATT + GATT Server & NUS API (ble/zen_ble_gatt.zc)
+extern fn zen_ble_nus_set_rx_cb(cb: void*);
+extern fn zen_ble_nus_notify(data: u8*, len: u16) -> i32;
+extern fn zen_ble_gatt_get_mtu() -> u16;
+extern fn zen_ble_nus_is_subscribed() -> bool;
+extern fn zen_ble_nus_rx_count() -> u32;
+extern fn zen_ble_nus_tx_count() -> u32;
+
+let g_ble_prov_ready: bool = false;
+let g_ble_prov_ssid: char[33];
+let g_ble_prov_pass: char[65];
 
 let g_http_rx_buf: u8[1024];
 let g_mqtt_sub_rx_count: u32 = 0;
@@ -1727,6 +1740,81 @@ fn cmd_wss(cmd: char*) {
     }
 }
 
+fn ble_nus_send_cstr(msg: char*) {
+    let n: u16 = 0;
+    while msg[n] != '\0' && n < (u16)120 {
+        n = n + (u16)1;
+    }
+    if n > 0 {
+        let _rc: i32 = zen_ble_nus_notify((u8*)msg, n);
+    }
+}
+
+fn ble_nus_rx_handler(data: u8*, len: u16) {
+    let buf: char[128];
+    let n: u16 = len;
+    if n > (u16)127 { n = (u16)127; }
+    let i: u16 = 0;
+    while i < n {
+        let b: u8 = data[i];
+        if b == (u8)10 || b == (u8)13 {
+            break;
+        }
+        if b >= (u8)32 && b <= (u8)126 {
+            buf[i] = (char)b;
+        } else {
+            buf[i] = '?';
+        }
+        i = i + (u16)1;
+    }
+    buf[i] = '\0';
+
+    bsp_uart_puts("\n[ble-nus] RX: ");
+    bsp_uart_puts(&buf[0]);
+    bsp_uart_puts("\n");
+
+    if wifi_starts_with(&buf[0], "ping") && buf[4] == '\0' {
+        ble_nus_send_cstr("pong (ZenRTOS-C6)\n");
+        return;
+    }
+    if wifi_starts_with(&buf[0], "led") && buf[3] == '\0' {
+        bsp_toggle_led();
+        ble_nus_send_cstr("LED toggled\n");
+        return;
+    }
+    if wifi_starts_with(&buf[0], "status") && buf[6] == '\0' {
+        ble_nus_send_cstr("ZenRTOS-C6 OK\n");
+        return;
+    }
+    if wifi_starts_with(&buf[0], "wifi:") {
+        let p: char* = &buf[5];
+        let si: u32 = 0;
+        while p[si] != '\0' && p[si] != ':' && si < 32 {
+            g_ble_prov_ssid[si] = p[si];
+            si = si + 1;
+        }
+        g_ble_prov_ssid[si] = '\0';
+        let pi: u32 = 0;
+        if p[si] == ':' {
+            let q: char* = &p[si + 1];
+            while q[pi] != '\0' && pi < 64 {
+                g_ble_prov_pass[pi] = q[pi];
+                pi = pi + 1;
+            }
+        }
+        g_ble_prov_pass[pi] = '\0';
+        if si > 0 {
+            g_ble_prov_ready = true;
+            bsp_uart_puts("[ble-prov] Saved Wi-Fi credentials for '");
+            bsp_uart_puts(&g_ble_prov_ssid[0]);
+            bsp_uart_puts("' (run 'ble prov' to connect)\n");
+            ble_nus_send_cstr("Wi-Fi creds saved\n");
+        } else {
+            ble_nus_send_cstr("Usage: wifi:<ssid>:<pass>\n");
+        }
+    }
+}
+
 fn cmd_ble(cmd: char*) {
     if wifi_starts_with(cmd, "ble init") {
         bsp_uart_puts("[ble] Booting ESP32-C6 BLE 5.3 Controller (VHCI)...\n");
@@ -1737,7 +1825,8 @@ fn cmd_ble(cmd: char*) {
             bsp_uart_puts(")\n");
             return;
         }
-        bsp_uart_puts("[ble] Controller READY (HCI Reset + LE Event Mask OK, ver=");
+        zen_ble_nus_set_rx_cb((void*)ble_nus_rx_handler);
+        bsp_uart_puts("[ble] Controller READY (HCI Reset + LE Event Mask + GATT/NUS OK, ver=");
         bsp_uart_puts(ble_drv_get_version());
         bsp_uart_puts(")\n");
         let mac: u8[6];
@@ -1857,6 +1946,51 @@ fn cmd_ble(cmd: char*) {
         bsp_uart_puts("Usage: ble adv [on [name] | off]\n");
         return;
     }
+    if wifi_starts_with(cmd, "ble notify ") {
+        if !zen_ble_is_connected() {
+            bsp_uart_puts("[ble] Not connected to any BLE peer.\n");
+            return;
+        }
+        if !zen_ble_nus_is_subscribed() {
+            bsp_uart_puts("[ble] Peer has not enabled NUS TX notifications (CCCD=0).\n");
+            return;
+        }
+        let msg: char* = &cmd[11];
+        let mlen: u16 = 0;
+        while msg[mlen] != '\0' && mlen < (u16)120 {
+            mlen = mlen + (u16)1;
+        }
+        let n: i32 = zen_ble_nus_notify((u8*)msg, mlen);
+        if n > 0 {
+            bsp_uart_puts("[ble-nus] Notified ");
+            bsp_uart_putdec((u32)n);
+            bsp_uart_puts(" B to peer.\n");
+        } else {
+            bsp_uart_puts("[ble-nus] Notify failed (err=");
+            wifi_put_i32(n);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if wifi_starts_with(cmd, "ble prov") {
+        if !g_ble_prov_ready {
+            bsp_uart_puts("[ble-prov] No Wi-Fi credentials received yet (send 'wifi:<ssid>:<pass>' over BLE NUS).\n");
+            return;
+        }
+        bsp_uart_puts("[ble-prov] Connecting Wi-Fi to '");
+        bsp_uart_puts(&g_ble_prov_ssid[0]);
+        bsp_uart_puts("'...\n");
+        let err: i32 = wifi_drv_connect(&g_ble_prov_ssid[0], &g_ble_prov_pass[0]);
+        if err == 0 {
+            g_ble_prov_ready = false;
+            ble_nus_send_cstr("Wi-Fi connecting...\n");
+        } else {
+            bsp_uart_puts("[ble-prov] Wi-Fi connect error: ");
+            wifi_put_i32(err);
+            bsp_uart_puts("\n");
+        }
+        return;
+    }
     if wifi_starts_with(cmd, "ble status") || cmd[3] == '\0' {
         if !ble_drv_is_inited() {
             bsp_uart_puts("[ble] Controller IDLE (run 'ble init').\n");
@@ -1884,6 +2018,14 @@ fn cmd_ble(cmd: char*) {
         } else {
             bsp_uart_puts("DISCONNECTED");
         }
+        bsp_uart_puts("\n[ble] GATT/NUS: MTU=");
+        bsp_uart_putdec((u32)zen_ble_gatt_get_mtu());
+        bsp_uart_puts(" | Notify=");
+        if zen_ble_nus_is_subscribed() { bsp_uart_puts("ON"); } else { bsp_uart_puts("OFF"); }
+        bsp_uart_puts(" | NUS rx=");
+        bsp_uart_putdec(zen_ble_nus_rx_count());
+        bsp_uart_puts(" tx=");
+        bsp_uart_putdec(zen_ble_nus_tx_count());
         bsp_uart_puts("\n[ble] HCI     : ");
         bsp_uart_putdec(ble_drv_evt_count());
         bsp_uart_puts(" evt rx | ");
@@ -1893,7 +2035,7 @@ fn cmd_ble(cmd: char*) {
         bsp_uart_puts(" B free\n");
         return;
     }
-    bsp_uart_puts("Usage: ble [init | mac | scan [sec] | adv [on [name] | off] | status]\n");
+    bsp_uart_puts("Usage: ble [init | mac | scan [sec] | adv [on [name] | off] | notify <msg> | prov | status]\n");
 }
 
 // Exported hook called by bsp/esp32c6/esp32c6.zc zensh> shell

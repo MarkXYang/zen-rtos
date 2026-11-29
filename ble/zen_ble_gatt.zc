@@ -1,0 +1,650 @@
+// ZenBLE Phase B3: Pure Zen-C L2CAP + ATT + GATT Server + Nordic UART Service (NUS)
+// Zero external middleware, 100% static memory. Runs directly over ESP32-C6 VHCI ACL.
+
+extern fn ble_drv_acl_tx(acl: u8*, len: u16) -> i32;
+extern fn zen_ble_is_connected() -> bool;
+extern fn zen_ble_get_conn_handle() -> u16;
+extern fn zen_ble_get_adv_name() -> char*;
+
+// L2CAP & ATT Protocol Constants (unique GATT_/ATT_ prefixes)
+def GATT_L2CAP_CID_ATT: u16       = 0x0004;
+def GATT_ATT_DEFAULT_MTU: u16     = 23;
+def GATT_ATT_MAX_MTU: u16         = 247;
+
+def ATT_OP_ERROR_RSP: u8          = 0x01;
+def ATT_OP_EXCHANGE_MTU_REQ: u8   = 0x02;
+def ATT_OP_EXCHANGE_MTU_RSP: u8   = 0x03;
+def ATT_OP_FIND_INFO_REQ: u8      = 0x04;
+def ATT_OP_FIND_INFO_RSP: u8      = 0x05;
+def ATT_OP_READ_BY_TYPE_REQ: u8   = 0x08;
+def ATT_OP_READ_BY_TYPE_RSP: u8   = 0x09;
+def ATT_OP_READ_REQ: u8           = 0x0A;
+def ATT_OP_READ_RSP: u8           = 0x0B;
+def ATT_OP_READ_BLOB_REQ: u8      = 0x0C;
+def ATT_OP_READ_BLOB_RSP: u8      = 0x0D;
+def ATT_OP_READ_BY_GRP_REQ: u8    = 0x10;
+def ATT_OP_READ_BY_GRP_RSP: u8    = 0x11;
+def ATT_OP_WRITE_REQ: u8          = 0x12;
+def ATT_OP_WRITE_RSP: u8          = 0x13;
+def ATT_OP_HANDLE_NOTIFY: u8      = 0x1B;
+def ATT_OP_WRITE_CMD: u8          = 0x52;
+
+def ATT_ERR_INVALID_HANDLE: u8    = 0x01;
+def ATT_ERR_WRITE_NOT_PERM: u8    = 0x03;
+def ATT_ERR_REQ_NOT_SUPP: u8      = 0x06;
+def ATT_ERR_INVALID_OFFSET: u8    = 0x07;
+def ATT_ERR_ATTR_NOT_FOUND: u8    = 0x0A;
+def ATT_ERR_INVALID_LEN: u8       = 0x0D;
+
+// Fixed GATT Attribute Handles (0x0001 .. 0x0012)
+def GATT_H_GAP_SVC: u16           = 0x0001;
+def GATT_H_DEVNAME_DECL: u16      = 0x0002;
+def GATT_H_DEVNAME_VAL: u16       = 0x0003;
+def GATT_H_APPEAR_DECL: u16       = 0x0004;
+def GATT_H_APPEAR_VAL: u16        = 0x0005;
+def GATT_H_DIS_SVC: u16           = 0x0006;
+def GATT_H_MFG_DECL: u16          = 0x0007;
+def GATT_H_MFG_VAL: u16           = 0x0008;
+def GATT_H_MODEL_DECL: u16        = 0x0009;
+def GATT_H_MODEL_VAL: u16         = 0x000A;
+def GATT_H_FW_DECL: u16           = 0x000B;
+def GATT_H_FW_VAL: u16            = 0x000C;
+def GATT_H_NUS_SVC: u16           = 0x000D;
+def GATT_H_NUS_RX_DECL: u16       = 0x000E;
+def GATT_H_NUS_RX_VAL: u16        = 0x000F;
+def GATT_H_NUS_TX_DECL: u16       = 0x0010;
+def GATT_H_NUS_TX_VAL: u16        = 0x0011;
+def GATT_H_NUS_TX_CCCD: u16       = 0x0012;
+def GATT_MAX_HANDLE: u16          = 0x0012;
+
+// Static GATT / NUS State
+let g_gatt_mtu: u16               = 23;
+let g_gatt_nus_cccd: u16          = 0;
+let g_gatt_nus_rx_cnt: u32        = 0;
+let g_gatt_nus_tx_cnt: u32        = 0;
+let g_gatt_nus_last_tx: u8[128];
+let g_gatt_nus_last_tx_len: u16   = 0;
+let g_gatt_acl_tx_buf: u8[260];
+let g_gatt_nus_rx_cb: void*       = (void*)0;
+
+// Helpers: little-endian 16-bit read/write
+fn gatt_rd16(p: u8*) -> u16 {
+    return (u16)p[0] | ((u16)p[1] << 8);
+}
+
+fn gatt_wr16(p: u8*, v: u16) {
+    p[0] = (u8)(v & (u16)0xFF);
+    p[1] = (u8)((v >> 8) & (u16)0xFF);
+}
+
+// Write Nordic UART Service 128-bit UUID (LSB-first wire order)
+// Base: 6E4000xx-B5A3-F393-E0A9-E50E24DCCA9E (byte12 = 0x01 svc, 0x02 RX, 0x03 TX)
+fn gatt_write_nus_uuid(dst: u8*, byte12: u8) {
+    dst[0]  = (u8)0x9E; dst[1]  = (u8)0xCA; dst[2]  = (u8)0xDC; dst[3]  = (u8)0x24;
+    dst[4]  = (u8)0x0E; dst[5]  = (u8)0xE5; dst[6]  = (u8)0xA9; dst[7]  = (u8)0xE0;
+    dst[8]  = (u8)0x93; dst[9]  = (u8)0xF3; dst[10] = (u8)0xA3; dst[11] = (u8)0xB5;
+    dst[12] = byte12;   dst[13] = (u8)0x00; dst[14] = (u8)0x40; dst[15] = (u8)0x6E;
+}
+
+fn gatt_copy_cstr(dst: u8*, cap: u16, s: char*) -> u16 {
+    let i: u16 = 0;
+    if s == (char*)0 { return (u16)0; }
+    while s[i] != '\0' && i < cap {
+        dst[i] = (u8)s[i];
+        i = i + 1;
+    }
+    return i;
+}
+
+// Send an ATT PDU wrapped in L2CAP (CID 0x0004) + HCI ACL Header
+fn gatt_send_att(conn_handle: u16, pdu: u8*, pdu_len: u16) -> i32 {
+    if pdu_len == 0 || (u16)(pdu_len + 8) > (u16)260 {
+        return -1;
+    }
+    let l2cap_total: u16 = pdu_len + (u16)4;
+    // HCI ACL Header: [handle | PB=0b00 (first non-auto-flush) | BC=0b00, len]
+    let hdr_h: u16 = conn_handle & (u16)0x0FFF;
+    gatt_wr16(&g_gatt_acl_tx_buf[0], hdr_h);
+    gatt_wr16(&g_gatt_acl_tx_buf[2], l2cap_total);
+    // L2CAP Header: [pdu_len, CID=0x0004]
+    gatt_wr16(&g_gatt_acl_tx_buf[4], pdu_len);
+    gatt_wr16(&g_gatt_acl_tx_buf[6], GATT_L2CAP_CID_ATT);
+    let i: u16 = 0;
+    while i < pdu_len {
+        g_gatt_acl_tx_buf[8 + i] = pdu[i];
+        i = i + 1;
+    }
+    return ble_drv_acl_tx(&g_gatt_acl_tx_buf[0], (u16)(8 + pdu_len));
+}
+
+fn gatt_send_error(conn_handle: u16, req_op: u8, attr_handle: u16, err_code: u8) {
+    let rsp: u8[5];
+    rsp[0] = ATT_OP_ERROR_RSP;
+    rsp[1] = req_op;
+    gatt_wr16(&rsp[2], attr_handle);
+    rsp[4] = err_code;
+    let _rc: i32 = gatt_send_att(conn_handle, &rsp[0], (u16)5);
+}
+
+// Read attribute value for any valid handle (0x0001 .. 0x0012) into out[cap]
+fn gatt_read_attr_val(handle: u16, out: u8*, cap: u16) -> i32 {
+    if handle == GATT_H_GAP_SVC {
+        if cap < 2 { return -1; }
+        gatt_wr16(out, (u16)0x1800);
+        return 2;
+    }
+    if handle == GATT_H_DEVNAME_DECL {
+        if cap < 5 { return -1; }
+        out[0] = (u8)0x02; // Read
+        gatt_wr16(&out[1], GATT_H_DEVNAME_VAL);
+        gatt_wr16(&out[3], (u16)0x2A00);
+        return 5;
+    }
+    if handle == GATT_H_DEVNAME_VAL {
+        let name: char* = zen_ble_get_adv_name();
+        if name == (char*)0 || name[0] == '\0' {
+            return (i32)gatt_copy_cstr(out, cap, "ZenRTOS-C6");
+        }
+        return (i32)gatt_copy_cstr(out, cap, name);
+    }
+    if handle == GATT_H_APPEAR_DECL {
+        if cap < 5 { return -1; }
+        out[0] = (u8)0x02;
+        gatt_wr16(&out[1], GATT_H_APPEAR_VAL);
+        gatt_wr16(&out[3], (u16)0x2A01);
+        return 5;
+    }
+    if handle == GATT_H_APPEAR_VAL {
+        if cap < 2 { return -1; }
+        out[0] = (u8)0x00; out[1] = (u8)0x00;
+        return 2;
+    }
+    if handle == GATT_H_DIS_SVC {
+        if cap < 2 { return -1; }
+        gatt_wr16(out, (u16)0x180A);
+        return 2;
+    }
+    if handle == GATT_H_MFG_DECL {
+        if cap < 5 { return -1; }
+        out[0] = (u8)0x02;
+        gatt_wr16(&out[1], GATT_H_MFG_VAL);
+        gatt_wr16(&out[3], (u16)0x2A29);
+        return 5;
+    }
+    if handle == GATT_H_MFG_VAL {
+        return (i32)gatt_copy_cstr(out, cap, "ZenRTOS");
+    }
+    if handle == GATT_H_MODEL_DECL {
+        if cap < 5 { return -1; }
+        out[0] = (u8)0x02;
+        gatt_wr16(&out[1], GATT_H_MODEL_VAL);
+        gatt_wr16(&out[3], (u16)0x2A24);
+        return 5;
+    }
+    if handle == GATT_H_MODEL_VAL {
+        return (i32)gatt_copy_cstr(out, cap, "ESP32-C6-Pico");
+    }
+    if handle == GATT_H_FW_DECL {
+        if cap < 5 { return -1; }
+        out[0] = (u8)0x02;
+        gatt_wr16(&out[1], GATT_H_FW_VAL);
+        gatt_wr16(&out[3], (u16)0x2A26);
+        return 5;
+    }
+    if handle == GATT_H_FW_VAL {
+        return (i32)gatt_copy_cstr(out, cap, "0.9-ZenC");
+    }
+    if handle == GATT_H_NUS_SVC {
+        if cap < 16 { return -1; }
+        gatt_write_nus_uuid(out, (u8)0x01);
+        return 16;
+    }
+    if handle == GATT_H_NUS_RX_DECL {
+        if cap < 19 { return -1; }
+        out[0] = (u8)0x0C; // Write + Write Without Response
+        gatt_wr16(&out[1], GATT_H_NUS_RX_VAL);
+        gatt_write_nus_uuid(&out[3], (u8)0x02);
+        return 19;
+    }
+    if handle == GATT_H_NUS_RX_VAL {
+        return 0;
+    }
+    if handle == GATT_H_NUS_TX_DECL {
+        if cap < 19 { return -1; }
+        out[0] = (u8)0x12; // Read + Notify
+        gatt_wr16(&out[1], GATT_H_NUS_TX_VAL);
+        gatt_write_nus_uuid(&out[3], (u8)0x03);
+        return 19;
+    }
+    if handle == GATT_H_NUS_TX_VAL {
+        let n: u16 = g_gatt_nus_last_tx_len;
+        if n > cap { n = cap; }
+        let i: u16 = 0;
+        while i < n {
+            out[i] = g_gatt_nus_last_tx[i];
+            i = i + 1;
+        }
+        return (i32)n;
+    }
+    if handle == GATT_H_NUS_TX_CCCD {
+        if cap < 2 { return -1; }
+        gatt_wr16(out, g_gatt_nus_cccd);
+        return 2;
+    }
+    return -1;
+}
+
+// Get 16-bit UUID of attribute handle (returns 0 if 128-bit UUID)
+fn gatt_attr_uuid16(handle: u16) -> u16 {
+    if handle == GATT_H_GAP_SVC || handle == GATT_H_DIS_SVC || handle == GATT_H_NUS_SVC {
+        return (u16)0x2800; // Primary Service
+    }
+    if handle == GATT_H_DEVNAME_DECL || handle == GATT_H_APPEAR_DECL ||
+       handle == GATT_H_MFG_DECL || handle == GATT_H_MODEL_DECL ||
+       handle == GATT_H_FW_DECL || handle == GATT_H_NUS_RX_DECL ||
+       handle == GATT_H_NUS_TX_DECL {
+        return (u16)0x2803; // Characteristic Declaration
+    }
+    if handle == GATT_H_DEVNAME_VAL { return (u16)0x2A00; }
+    if handle == GATT_H_APPEAR_VAL  { return (u16)0x2A01; }
+    if handle == GATT_H_MFG_VAL     { return (u16)0x2A29; }
+    if handle == GATT_H_MODEL_VAL   { return (u16)0x2A24; }
+    if handle == GATT_H_FW_VAL      { return (u16)0x2A26; }
+    if handle == GATT_H_NUS_TX_CCCD { return (u16)0x2902; }
+    return (u16)0; // 128-bit UUID (NUS RX / NUS TX)
+}
+
+fn gatt_invoke_nus_rx_cb(_data: u8*, _len: u16) {
+    let _cb: void* = g_gatt_nus_rx_cb;
+    if _cb == (void*)0 { return; }
+    raw {
+        typedef void (*zen_ble_nus_cb_t)(const uint8_t *, uint16_t);
+        ((zen_ble_nus_cb_t)_cb)(_data, _len);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ATT Request Handlers
+// ---------------------------------------------------------------------------
+fn gatt_handle_exchange_mtu(conn_handle: u16, pdu: u8*, pdu_len: u16) {
+    if pdu_len < 3 {
+        gatt_send_error(conn_handle, ATT_OP_EXCHANGE_MTU_REQ, (u16)0, ATT_ERR_INVALID_LEN);
+        return;
+    }
+    let cli_mtu: u16 = gatt_rd16(&pdu[1]);
+    if cli_mtu < GATT_ATT_DEFAULT_MTU { cli_mtu = GATT_ATT_DEFAULT_MTU; }
+    if cli_mtu > GATT_ATT_MAX_MTU { cli_mtu = GATT_ATT_MAX_MTU; }
+    g_gatt_mtu = cli_mtu;
+
+    let rsp: u8[3];
+    rsp[0] = ATT_OP_EXCHANGE_MTU_RSP;
+    gatt_wr16(&rsp[1], GATT_ATT_MAX_MTU);
+    let _rc: i32 = gatt_send_att(conn_handle, &rsp[0], (u16)3);
+}
+
+fn gatt_handle_read_by_group(conn_handle: u16, pdu: u8*, pdu_len: u16) {
+    if pdu_len < 7 {
+        gatt_send_error(conn_handle, ATT_OP_READ_BY_GRP_REQ, (u16)0, ATT_ERR_INVALID_LEN);
+        return;
+    }
+    let start_h: u16 = gatt_rd16(&pdu[1]);
+    let end_h: u16   = gatt_rd16(&pdu[3]);
+    let uuid_len: u16 = pdu_len - (u16)5;
+    if start_h == 0 || start_h > end_h {
+        gatt_send_error(conn_handle, ATT_OP_READ_BY_GRP_REQ, start_h, ATT_ERR_INVALID_HANDLE);
+        return;
+    }
+    if uuid_len != 2 || gatt_rd16(&pdu[5]) != (u16)0x2800 {
+        gatt_send_error(conn_handle, ATT_OP_READ_BY_GRP_REQ, start_h, ATT_ERR_ATTR_NOT_FOUND);
+        return;
+    }
+
+    let rsp: u8[250];
+    rsp[0] = ATT_OP_READ_BY_GRP_RSP;
+    let pos: u16 = 2;
+    let item_len: u8 = 0;
+
+    // Service 1: GAP (0x0001..0x0005, UUID 0x1800) -> 6 bytes per item
+    if start_h <= GATT_H_GAP_SVC && end_h >= GATT_H_GAP_SVC {
+        if (u16)(pos + 6) <= g_gatt_mtu {
+            item_len = (u8)6;
+            gatt_wr16(&rsp[pos], GATT_H_GAP_SVC);
+            gatt_wr16(&rsp[pos + 2], GATT_H_APPEAR_VAL);
+            gatt_wr16(&rsp[pos + 4], (u16)0x1800);
+            pos = pos + (u16)6;
+        }
+    }
+    // Service 2: DIS (0x0006..0x000C, UUID 0x180A) -> 6 bytes per item
+    if start_h <= GATT_H_DIS_SVC && end_h >= GATT_H_DIS_SVC {
+        if (item_len == 0 || item_len == 6) && (u16)(pos + 6) <= g_gatt_mtu {
+            item_len = (u8)6;
+            gatt_wr16(&rsp[pos], GATT_H_DIS_SVC);
+            gatt_wr16(&rsp[pos + 2], GATT_H_FW_VAL);
+            gatt_wr16(&rsp[pos + 4], (u16)0x180A);
+            pos = pos + (u16)6;
+        }
+    }
+    // Service 3: NUS (0x000D..0x0012, 128-bit UUID) -> 20 bytes per item
+    if start_h <= GATT_H_NUS_SVC && end_h >= GATT_H_NUS_SVC {
+        if item_len == 0 && (u16)(pos + 20) <= g_gatt_mtu {
+            item_len = (u8)20;
+            gatt_wr16(&rsp[pos], GATT_H_NUS_SVC);
+            gatt_wr16(&rsp[pos + 2], GATT_H_NUS_TX_CCCD);
+            gatt_write_nus_uuid(&rsp[pos + 4], (u8)0x01);
+            pos = pos + (u16)20;
+        }
+    }
+
+    if item_len == 0 {
+        gatt_send_error(conn_handle, ATT_OP_READ_BY_GRP_REQ, start_h, ATT_ERR_ATTR_NOT_FOUND);
+        return;
+    }
+    rsp[1] = item_len;
+    let _rc: i32 = gatt_send_att(conn_handle, &rsp[0], pos);
+}
+
+fn gatt_handle_read_by_type(conn_handle: u16, pdu: u8*, pdu_len: u16) {
+    if pdu_len < 7 {
+        gatt_send_error(conn_handle, ATT_OP_READ_BY_TYPE_REQ, (u16)0, ATT_ERR_INVALID_LEN);
+        return;
+    }
+    let start_h: u16 = gatt_rd16(&pdu[1]);
+    let end_h: u16   = gatt_rd16(&pdu[3]);
+    let uuid_len: u16 = pdu_len - (u16)5;
+    if start_h == 0 || start_h > end_h {
+        gatt_send_error(conn_handle, ATT_OP_READ_BY_TYPE_REQ, start_h, ATT_ERR_INVALID_HANDLE);
+        return;
+    }
+    if uuid_len != 2 {
+        gatt_send_error(conn_handle, ATT_OP_READ_BY_TYPE_REQ, start_h, ATT_ERR_ATTR_NOT_FOUND);
+        return;
+    }
+    let want_uuid: u16 = gatt_rd16(&pdu[5]);
+
+    let rsp: u8[250];
+    let val: u8[64];
+    rsp[0] = ATT_OP_READ_BY_TYPE_RSP;
+    let pos: u16 = 2;
+    let item_len: u8 = 0;
+
+    let h: u16 = start_h;
+    while h <= end_h && h <= GATT_MAX_HANDLE {
+        if gatt_attr_uuid16(h) == want_uuid {
+            let vlen: i32 = gatt_read_attr_val(h, &val[0], (u16)64);
+            if vlen >= 0 {
+                let this_len: u16 = (u16)(2 + vlen);
+                let max_val: u16 = g_gatt_mtu - (u16)2;
+                if this_len > max_val {
+                    this_len = max_val;
+                    vlen = (i32)(this_len - (u16)2);
+                }
+                if item_len == 0 {
+                    item_len = (u8)this_len;
+                } else if (u16)item_len != this_len {
+                    break; // Different item length -> client will continue from next handle
+                }
+                if (u16)(pos + this_len) > g_gatt_mtu {
+                    break;
+                }
+                gatt_wr16(&rsp[pos], h);
+                let k: i32 = 0;
+                while k < vlen {
+                    rsp[pos + (u16)2 + (u16)k] = val[k];
+                    k = k + 1;
+                }
+                pos = pos + this_len;
+            }
+        }
+        h = h + (u16)1;
+    }
+
+    if item_len == 0 {
+        gatt_send_error(conn_handle, ATT_OP_READ_BY_TYPE_REQ, start_h, ATT_ERR_ATTR_NOT_FOUND);
+        return;
+    }
+    rsp[1] = item_len;
+    let _rc: i32 = gatt_send_att(conn_handle, &rsp[0], pos);
+}
+
+fn gatt_handle_find_info(conn_handle: u16, pdu: u8*, pdu_len: u16) {
+    if pdu_len < 5 {
+        gatt_send_error(conn_handle, ATT_OP_FIND_INFO_REQ, (u16)0, ATT_ERR_INVALID_LEN);
+        return;
+    }
+    let start_h: u16 = gatt_rd16(&pdu[1]);
+    let end_h: u16   = gatt_rd16(&pdu[3]);
+    if start_h == 0 || start_h > end_h || start_h > GATT_MAX_HANDLE {
+        gatt_send_error(conn_handle, ATT_OP_FIND_INFO_REQ, start_h, ATT_ERR_ATTR_NOT_FOUND);
+        return;
+    }
+
+    let rsp: u8[250];
+    rsp[0] = ATT_OP_FIND_INFO_RSP;
+    let pos: u16 = 2;
+    let fmt: u8 = 0; // 1 = 16-bit UUIDs, 2 = 128-bit UUIDs
+
+    let h: u16 = start_h;
+    while h <= end_h && h <= GATT_MAX_HANDLE {
+        let u16v: u16 = gatt_attr_uuid16(h);
+        if u16v != 0 {
+            if fmt == 2 { break; }
+            if (u16)(pos + 4) > g_gatt_mtu { break; }
+            fmt = (u8)1;
+            gatt_wr16(&rsp[pos], h);
+            gatt_wr16(&rsp[pos + 2], u16v);
+            pos = pos + (u16)4;
+        } else {
+            if fmt == 1 { break; }
+            if (u16)(pos + 18) > g_gatt_mtu { break; }
+            fmt = (u8)2;
+            gatt_wr16(&rsp[pos], h);
+            if h == GATT_H_NUS_RX_VAL {
+                gatt_write_nus_uuid(&rsp[pos + 2], (u8)0x02);
+            } else {
+                gatt_write_nus_uuid(&rsp[pos + 2], (u8)0x03);
+            }
+            pos = pos + (u16)18;
+        }
+        h = h + (u16)1;
+    }
+
+    if fmt == 0 {
+        gatt_send_error(conn_handle, ATT_OP_FIND_INFO_REQ, start_h, ATT_ERR_ATTR_NOT_FOUND);
+        return;
+    }
+    rsp[1] = fmt;
+    let _rc: i32 = gatt_send_att(conn_handle, &rsp[0], pos);
+}
+
+fn gatt_handle_read(conn_handle: u16, pdu: u8*, pdu_len: u16, is_blob: bool) {
+    let min_len: u16 = 3;
+    let req_op: u8 = ATT_OP_READ_REQ;
+    let rsp_op: u8 = ATT_OP_READ_RSP;
+    if is_blob {
+        min_len = (u16)5;
+        req_op = ATT_OP_READ_BLOB_REQ;
+        rsp_op = ATT_OP_READ_BLOB_RSP;
+    }
+    if pdu_len < min_len {
+        gatt_send_error(conn_handle, req_op, (u16)0, ATT_ERR_INVALID_LEN);
+        return;
+    }
+    let handle: u16 = gatt_rd16(&pdu[1]);
+    let offset: u16 = 0;
+    if is_blob { offset = gatt_rd16(&pdu[3]); }
+
+    let val: u8[128];
+    let vlen: i32 = gatt_read_attr_val(handle, &val[0], (u16)128);
+    if vlen < 0 {
+        gatt_send_error(conn_handle, req_op, handle, ATT_ERR_INVALID_HANDLE);
+        return;
+    }
+    if (i32)offset > vlen {
+        gatt_send_error(conn_handle, req_op, handle, ATT_ERR_INVALID_OFFSET);
+        return;
+    }
+    let rem: u16 = (u16)(vlen - (i32)offset);
+    let max_chunk: u16 = g_gatt_mtu - (u16)1;
+    if rem > max_chunk { rem = max_chunk; }
+
+    let rsp: u8[250];
+    rsp[0] = rsp_op;
+    let i: u16 = 0;
+    while i < rem {
+        rsp[1 + i] = val[offset + i];
+        i = i + 1;
+    }
+    let _rc: i32 = gatt_send_att(conn_handle, &rsp[0], (u16)(1 + rem));
+}
+
+fn gatt_handle_write(conn_handle: u16, pdu: u8*, pdu_len: u16, send_rsp: bool) {
+    if pdu_len < 3 {
+        if send_rsp {
+            gatt_send_error(conn_handle, ATT_OP_WRITE_REQ, (u16)0, ATT_ERR_INVALID_LEN);
+        }
+        return;
+    }
+    let handle: u16 = gatt_rd16(&pdu[1]);
+    let dlen: u16   = pdu_len - (u16)3;
+
+    if handle == GATT_H_NUS_TX_CCCD {
+        if dlen != 2 {
+            if send_rsp {
+                gatt_send_error(conn_handle, ATT_OP_WRITE_REQ, handle, ATT_ERR_INVALID_LEN);
+            }
+            return;
+        }
+        g_gatt_nus_cccd = gatt_rd16(&pdu[3]);
+        if send_rsp {
+            let rsp: u8 = ATT_OP_WRITE_RSP;
+            let _rc: i32 = gatt_send_att(conn_handle, &rsp, (u16)1);
+        }
+        return;
+    }
+
+    if handle == GATT_H_NUS_RX_VAL {
+        g_gatt_nus_rx_cnt = g_gatt_nus_rx_cnt + 1;
+        if send_rsp {
+            let rsp: u8 = ATT_OP_WRITE_RSP;
+            let _rc: i32 = gatt_send_att(conn_handle, &rsp, (u16)1);
+        }
+        if dlen > 0 {
+            gatt_invoke_nus_rx_cb(&pdu[3], dlen);
+        }
+        return;
+    }
+
+    if send_rsp {
+        gatt_send_error(conn_handle, ATT_OP_WRITE_REQ, handle, ATT_ERR_WRITE_NOT_PERM);
+    }
+}
+
+// ===========================================================================
+// Public ZenBLE Phase B3 API
+// ===========================================================================
+@used
+fn zen_ble_rx_hci_acl(acl: u8*, len: u16) {
+    if acl == (u8*)0 || len < 8 {
+        return;
+    }
+    let conn_handle: u16 = gatt_rd16(&acl[0]) & (u16)0x0FFF;
+    let acl_len: u16     = gatt_rd16(&acl[2]);
+    let l2cap_len: u16   = gatt_rd16(&acl[4]);
+    let l2cap_cid: u16   = gatt_rd16(&acl[6]);
+
+    if l2cap_cid != GATT_L2CAP_CID_ATT {
+        return;
+    }
+    if acl_len < 4 || l2cap_len == 0 || (u16)(8 + l2cap_len) > len {
+        return;
+    }
+
+    let pdu: u8* = &acl[8];
+    let op: u8 = pdu[0];
+
+    if op == ATT_OP_EXCHANGE_MTU_REQ {
+        gatt_handle_exchange_mtu(conn_handle, pdu, l2cap_len);
+    } else if op == ATT_OP_READ_BY_GRP_REQ {
+        gatt_handle_read_by_group(conn_handle, pdu, l2cap_len);
+    } else if op == ATT_OP_READ_BY_TYPE_REQ {
+        gatt_handle_read_by_type(conn_handle, pdu, l2cap_len);
+    } else if op == ATT_OP_FIND_INFO_REQ {
+        gatt_handle_find_info(conn_handle, pdu, l2cap_len);
+    } else if op == ATT_OP_READ_REQ {
+        gatt_handle_read(conn_handle, pdu, l2cap_len, false);
+    } else if op == ATT_OP_READ_BLOB_REQ {
+        gatt_handle_read(conn_handle, pdu, l2cap_len, true);
+    } else if op == ATT_OP_WRITE_REQ {
+        gatt_handle_write(conn_handle, pdu, l2cap_len, true);
+    } else if op == ATT_OP_WRITE_CMD {
+        gatt_handle_write(conn_handle, pdu, l2cap_len, false);
+    } else {
+        gatt_send_error(conn_handle, op, (u16)0, ATT_ERR_REQ_NOT_SUPP);
+    }
+}
+
+@used
+fn zen_ble_gatt_on_disconnect() {
+    g_gatt_mtu = GATT_ATT_DEFAULT_MTU;
+    g_gatt_nus_cccd = (u16)0;
+}
+
+@used
+fn zen_ble_nus_set_rx_cb(cb: void*) {
+    g_gatt_nus_rx_cb = cb;
+}
+
+@used
+fn zen_ble_nus_notify(data: u8*, len: u16) -> i32 {
+    if !zen_ble_is_connected() {
+        return -1;
+    }
+    if (g_gatt_nus_cccd & (u16)0x0001) == 0 {
+        return -2; // Client has not enabled notifications via CCCD
+    }
+    if data == (u8*)0 || len == 0 {
+        return -3;
+    }
+    let max_payload: u16 = g_gatt_mtu - (u16)3;
+    let send_len: u16 = len;
+    if send_len > max_payload { send_len = max_payload; }
+    if send_len > (u16)128 { send_len = (u16)128; }
+
+    let pdu: u8[132];
+    pdu[0] = ATT_OP_HANDLE_NOTIFY;
+    gatt_wr16(&pdu[1], GATT_H_NUS_TX_VAL);
+    let i: u16 = 0;
+    while i < send_len {
+        pdu[3 + i] = data[i];
+        g_gatt_nus_last_tx[i] = data[i];
+        i = i + 1;
+    }
+    g_gatt_nus_last_tx_len = send_len;
+
+    let rc: i32 = gatt_send_att(zen_ble_get_conn_handle(), &pdu[0], (u16)(3 + send_len));
+    if rc == 0 {
+        g_gatt_nus_tx_cnt = g_gatt_nus_tx_cnt + 1;
+        return (i32)send_len;
+    }
+    return rc;
+}
+
+@used
+fn zen_ble_gatt_get_mtu() -> u16 {
+    return g_gatt_mtu;
+}
+
+@used
+fn zen_ble_nus_is_subscribed() -> bool {
+    return (g_gatt_nus_cccd & (u16)0x0001) != 0;
+}
+
+@used
+fn zen_ble_nus_rx_count() -> u32 {
+    return g_gatt_nus_rx_cnt;
+}
+
+@used
+fn zen_ble_nus_tx_count() -> u32 {
+    return g_gatt_nus_tx_cnt;
+}

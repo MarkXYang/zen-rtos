@@ -210,6 +210,11 @@ extern void     r_ble_hci_trans_cfg_hs(ble_hci_rx_evt_fn evt_cb, void *evt_arg,
 extern uint8_t *r_ble_hci_trans_buf_alloc(int type);
 extern void     r_ble_hci_trans_buf_free(uint8_t *buf);
 extern int      r_ble_hci_trans_hs_cmd_tx(uint8_t *cmd);
+extern int      r_ble_hci_trans_hs_acl_tx(void *om);
+extern void    *r_os_msys_get_pkthdr(uint16_t dsize, uint16_t user_hdr_len);
+extern int      r_os_mbuf_append(void *om, const void *data, uint16_t len);
+extern uint16_t r_os_mbuf_len(const void *om);
+extern int      r_os_mbuf_copydata(const void *om, int off, int len, void *dst);
 extern void     r_os_mbuf_free_chain(void *om);
 
 // ===========================================================================
@@ -631,10 +636,17 @@ static uint8_t    g_hci_rsp_len = 0;
 static uint32_t   g_hci_evt_cnt = 0;
 static uint32_t   g_hci_acl_cnt = 0;
 typedef void (*ble_evt_host_cb_t)(const uint8_t *ev, uint16_t len);
+typedef void (*ble_acl_host_cb_t)(const uint8_t *acl, uint16_t len);
 static ble_evt_host_cb_t g_ble_evt_host_cb = NULL;
+static ble_acl_host_cb_t g_ble_acl_host_cb = NULL;
+static uint8_t           g_ble_acl_rx_buf[260];
 
 void ble_drv_set_evt_cb(void *cb) {
     g_ble_evt_host_cb = (ble_evt_host_cb_t)cb;
+}
+
+void ble_drv_set_acl_cb(void *cb) {
+    g_ble_acl_host_cb = (ble_acl_host_cb_t)cb;
 }
 
 static int ble_hci_evt_rx_cb(uint8_t *hci_ev, void *arg) {
@@ -669,7 +681,34 @@ static int ble_hci_evt_rx_cb(uint8_t *hci_ev, void *arg) {
 static int ble_hci_acl_rx_cb(void *om, void *arg) {
     (void)arg;
     g_hci_acl_cnt++;
-    if (om) r_os_mbuf_free_chain(om);
+    if (om) {
+        if (g_ble_acl_host_cb) {
+            uint16_t total = r_os_mbuf_len(om);
+            if (total > sizeof(g_ble_acl_rx_buf)) {
+                total = (uint16_t)sizeof(g_ble_acl_rx_buf);
+            }
+            if (total >= 4U && r_os_mbuf_copydata(om, 0, total, g_ble_acl_rx_buf) == 0) {
+                g_ble_acl_host_cb(g_ble_acl_rx_buf, total);
+            }
+        }
+        r_os_mbuf_free_chain(om);
+    }
+    return 0;
+}
+
+int32_t ble_drv_acl_tx(const uint8_t *acl, uint16_t len) {
+    if (!g_ble_inited || !acl || len < 4U) return -1;
+    void *om = r_os_msys_get_pkthdr(len, 16);
+    if (!om) return -2;
+    if (r_os_mbuf_append(om, acl, len) != 0) {
+        r_os_mbuf_free_chain(om);
+        return -3;
+    }
+    int rc = r_ble_hci_trans_hs_acl_tx(om);
+    if (rc != 0) {
+        r_os_mbuf_free_chain(om);
+        return -4;
+    }
     return 0;
 }
 

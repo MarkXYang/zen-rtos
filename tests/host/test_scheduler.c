@@ -1830,14 +1830,28 @@ static void test_zen_tls13_handshake_and_https(void) {
 // Test 25: ZenBLE Pure Zen-C HCI + GAP Scanner & Advertiser
 // -------------------------------------------------------------------------
 static void (*g_mock_ble_evt_cb)(const uint8_t *ev, uint16_t len) = NULL;
+static void (*g_mock_ble_acl_cb)(const uint8_t *acl, uint16_t len) = NULL;
 static uint16_t g_mock_ble_opcodes[16];
 static uint32_t g_mock_ble_cmd_count = 0;
 static uint8_t  g_mock_ble_last_adv_data[32];
 static uint8_t  g_mock_ble_last_adv_len = 0;
+static uint8_t  g_mock_ble_last_acl_tx[260];
+static uint16_t g_mock_ble_last_acl_tx_len = 0;
+static uint32_t g_mock_ble_acl_tx_count = 0;
 
 int32_t ble_drv_init(void) { return 0; }
 void ble_drv_set_evt_cb(void *cb) {
     g_mock_ble_evt_cb = (void (*)(const uint8_t *, uint16_t))cb;
+}
+void ble_drv_set_acl_cb(void *cb) {
+    g_mock_ble_acl_cb = (void (*)(const uint8_t *, uint16_t))cb;
+}
+int32_t ble_drv_acl_tx(const uint8_t *acl, uint16_t len) {
+    if (len > sizeof(g_mock_ble_last_acl_tx)) len = (uint16_t)sizeof(g_mock_ble_last_acl_tx);
+    memcpy(g_mock_ble_last_acl_tx, acl, len);
+    g_mock_ble_last_acl_tx_len = len;
+    g_mock_ble_acl_tx_count++;
+    return 0;
 }
 int32_t ble_drv_hci_cmd_sync(uint16_t opcode, const uint8_t *params, uint8_t plen,
                              uint8_t *rsp_out, uint8_t rsp_cap, uint32_t timeout_ms) {
@@ -1977,6 +1991,128 @@ static void test_zen_ble_hci_gap_scan_and_adv(void) {
     printf("          ZenBLE HCI + GAP scanner & connectable peripheral verified. [PASS]\n");
 }
 
+// -------------------------------------------------------------------------
+// Test 26: ZenBLE L2CAP + ATT + GATT Server & Nordic UART Service (NUS)
+// -------------------------------------------------------------------------
+static char     g_mock_nus_rx_buf[64];
+static uint16_t g_mock_nus_rx_len = 0;
+
+static void mock_nus_rx_cb(const uint8_t *data, uint16_t len) {
+    if (len >= sizeof(g_mock_nus_rx_buf)) len = (uint16_t)(sizeof(g_mock_nus_rx_buf) - 1);
+    memcpy(g_mock_nus_rx_buf, data, len);
+    g_mock_nus_rx_buf[len] = '\0';
+    g_mock_nus_rx_len = len;
+}
+
+static void inject_mock_att(uint16_t conn_h, const uint8_t *pdu, uint16_t pdu_len) {
+    uint8_t acl[260];
+    uint16_t l2cap_total = (uint16_t)(pdu_len + 4);
+    acl[0] = (uint8_t)(conn_h & 0xFF);
+    acl[1] = (uint8_t)((conn_h >> 8) & 0x0F);
+    acl[2] = (uint8_t)(l2cap_total & 0xFF);
+    acl[3] = (uint8_t)(l2cap_total >> 8);
+    acl[4] = (uint8_t)(pdu_len & 0xFF);
+    acl[5] = (uint8_t)(pdu_len >> 8);
+    acl[6] = 0x04; acl[7] = 0x00; // CID = 0x0004 (ATT)
+    memcpy(acl + 8, pdu, pdu_len);
+    g_mock_ble_last_acl_tx_len = 0;
+    g_mock_ble_acl_cb(acl, (uint16_t)(8 + pdu_len));
+}
+
+static void test_zen_ble_gatt_server_and_nus(void) {
+    printf("[TEST 26] Verifying ZenBLE L2CAP/ATT/GATT Server, NUS RX/TX & CCCD...\n");
+    assert(g_mock_ble_acl_cb != NULL);
+    zen_ble_nus_set_rx_cb((void *)mock_nus_rx_cb);
+
+    // Connect peer (handle 0x0040)
+    uint8_t conn_ev[] = {
+        0x3E, 19, 0x01, 0x00, 0x40, 0x00, 0x01, 0x00,
+        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x18, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00
+    };
+    g_mock_ble_evt_cb(conn_ev, sizeof(conn_ev));
+    assert(zen_ble_is_connected());
+
+    // 1. Exchange MTU Request (247) -> Exchange MTU Response (247)
+    uint8_t mtu_req[] = { 0x02, 247, 0 };
+    inject_mock_att(0x0040, mtu_req, sizeof(mtu_req));
+    assert(g_mock_ble_last_acl_tx_len == 8 + 3);
+    assert(g_mock_ble_last_acl_tx[8] == 0x03);
+    assert(zen_ble_gatt_get_mtu() == 247);
+
+    // 2. Primary Service Discovery (0x0001..0xFFFF -> GAP 0x1800 + DIS 0x180A)
+    uint8_t grp_req1[] = { 0x10, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28 };
+    inject_mock_att(0x0040, grp_req1, sizeof(grp_req1));
+    assert(g_mock_ble_last_acl_tx[8] == 0x11);
+    assert(g_mock_ble_last_acl_tx[9] == 6); // 6 bytes per 16-bit service
+    assert(g_mock_ble_last_acl_tx_len == 8 + 2 + 12);
+
+    // Primary Service Discovery pass 2 (0x000D..0xFFFF -> 128-bit NUS service)
+    uint8_t grp_req2[] = { 0x10, 0x0D, 0x00, 0xFF, 0xFF, 0x00, 0x28 };
+    inject_mock_att(0x0040, grp_req2, sizeof(grp_req2));
+    assert(g_mock_ble_last_acl_tx[8] == 0x11);
+    assert(g_mock_ble_last_acl_tx[9] == 20); // 20 bytes for 128-bit NUS UUID
+    assert(g_mock_ble_last_acl_tx[8 + 2 + 16] == 0x01); // NUS byte12 = 0x01
+    assert(g_mock_ble_last_acl_tx[8 + 2 + 19] == 0x6E); // NUS byte15 = 0x6E
+
+    // 3. Characteristic Discovery on NUS (0x000D..0x0012 -> NUS RX + NUS TX)
+    uint8_t char_req[] = { 0x08, 0x0D, 0x00, 0x12, 0x00, 0x03, 0x28 };
+    inject_mock_att(0x0040, char_req, sizeof(char_req));
+    assert(g_mock_ble_last_acl_tx[8] == 0x09);
+    assert(g_mock_ble_last_acl_tx[9] == 21); // 2B handle + 1B props + 2B val_h + 16B UUID
+    assert(g_mock_ble_last_acl_tx_len == 8 + 2 + 42);
+
+    // 4. Find Information for CCCD (0x0012..0x0012 -> 0x2902)
+    uint8_t fi_req[] = { 0x04, 0x12, 0x00, 0x12, 0x00 };
+    inject_mock_att(0x0040, fi_req, sizeof(fi_req));
+    assert(g_mock_ble_last_acl_tx[8] == 0x05);
+    assert(g_mock_ble_last_acl_tx[9] == 1); // 16-bit UUIDs
+    assert(g_mock_ble_last_acl_tx[12] == 0x02 && g_mock_ble_last_acl_tx[13] == 0x29);
+
+    // 5. Read Device Name (handle 0x0003) & Manufacturer (handle 0x0008)
+    uint8_t rd_name[] = { 0x0A, 0x03, 0x00 };
+    inject_mock_att(0x0040, rd_name, sizeof(rd_name));
+    assert(g_mock_ble_last_acl_tx[8] == 0x0B);
+    assert(memcmp(&g_mock_ble_last_acl_tx[9], "ZenRTOS-C6", 10) == 0);
+
+    uint8_t rd_mfg[] = { 0x0A, 0x08, 0x00 };
+    inject_mock_att(0x0040, rd_mfg, sizeof(rd_mfg));
+    assert(g_mock_ble_last_acl_tx[8] == 0x0B);
+    assert(memcmp(&g_mock_ble_last_acl_tx[9], "ZenRTOS", 7) == 0);
+
+    // 6. Enable NUS TX Notifications via CCCD Write Request (handle 0x0012 = 0x0001)
+    assert(!zen_ble_nus_is_subscribed());
+    uint8_t wr_cccd[] = { 0x12, 0x12, 0x00, 0x01, 0x00 };
+    inject_mock_att(0x0040, wr_cccd, sizeof(wr_cccd));
+    assert(g_mock_ble_last_acl_tx[8] == 0x13); // ATT Write Response
+    assert(zen_ble_nus_is_subscribed());
+
+    // 7. Write NUS RX via Write Command (handle 0x000F = "hello-ble")
+    g_mock_nus_rx_len = 0;
+    uint8_t wr_nus[] = { 0x52, 0x0F, 0x00, 'h','e','l','l','o','-','b','l','e' };
+    inject_mock_att(0x0040, wr_nus, sizeof(wr_nus));
+    assert(g_mock_nus_rx_len == 9);
+    assert(strcmp(g_mock_nus_rx_buf, "hello-ble") == 0);
+    assert(zen_ble_nus_rx_count() == 1);
+
+    // 8. Send NUS TX Notification ("pong") -> ATT 0x1B on handle 0x0011
+    g_mock_ble_last_acl_tx_len = 0;
+    assert(zen_ble_nus_notify((const uint8_t *)"pong", 4) == 4);
+    assert(g_mock_ble_last_acl_tx[8] == 0x1B);
+    assert(g_mock_ble_last_acl_tx[9] == 0x11 && g_mock_ble_last_acl_tx[10] == 0x00);
+    assert(memcmp(&g_mock_ble_last_acl_tx[11], "pong", 4) == 0);
+    assert(zen_ble_nus_tx_count() == 1);
+
+    // 9. Disconnect resets MTU to 23 and clears CCCD subscription
+    uint8_t disc_ev[] = { 0x05, 4, 0x00, 0x40, 0x00, 0x13 };
+    g_mock_ble_evt_cb(disc_ev, sizeof(disc_ev));
+    assert(!zen_ble_is_connected());
+    assert(zen_ble_gatt_get_mtu() == 23);
+    assert(!zen_ble_nus_is_subscribed());
+
+    printf("          ZenBLE L2CAP/ATT/GATT Server & NUS verified. [PASS]\n");
+}
+
 int main(void) {
     printf("====================================================\n");
     printf("      ZenRTOS Host Verification Test Suite         \n");
@@ -2007,9 +2143,10 @@ int main(void) {
     test_zen_tls_crypto_vectors();
     test_zen_tls13_handshake_and_https();
     test_zen_ble_hci_gap_scan_and_adv();
+    test_zen_ble_gatt_server_and_nus();
 
     printf("====================================================\n");
-    printf("  ALL 25 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
+    printf("  ALL 26 UNIT TESTS PASSED SUCCESSFULLY! (100%%)     \n");
     printf("====================================================\n");
     return 0;
 }

@@ -5,9 +5,12 @@
 // Lower-layer VHCI driver hooks (implemented in ble_osi.c or host test mocks)
 extern fn ble_drv_init() -> i32;
 extern fn ble_drv_set_evt_cb(cb: void*);
+extern fn ble_drv_set_acl_cb(cb: void*);
 extern fn ble_drv_hci_cmd_sync(opcode: u16, params: u8*, plen: u8,
                                rsp_out: u8*, rsp_cap: u8, timeout_ms: u32) -> i32;
 extern fn bsp_uart_puts(s: char*);
+extern fn zen_ble_rx_hci_acl(acl: u8*, len: u16);
+extern fn zen_ble_gatt_on_disconnect();
 
 // HCI Opcodes (unique BLE_ prefix across Zen-C translation units)
 def BLE_HCI_SET_EVT_MASK: u16        = 0x0C01;
@@ -222,6 +225,7 @@ fn zen_ble_rx_hci_evt(ev: u8*, len: u16) {
         if ev[2] == (u8)0 {
             g_ble_connected   = false;
             g_ble_conn_handle = (u16)0xFFFF;
+            zen_ble_gatt_on_disconnect();
             bsp_uart_puts("\n[ble] Peer disconnected.\n");
         }
     }
@@ -241,6 +245,7 @@ fn zen_ble_init() -> i32 {
         return rc;
     }
     ble_drv_set_evt_cb((void*)zen_ble_rx_hci_evt);
+    ble_drv_set_acl_cb((void*)zen_ble_rx_hci_acl);
 
     // Enable Disconnection Complete + LE Meta Event in HCI Event Mask (0x0C01)
     let emask: u8[8];
@@ -382,14 +387,16 @@ fn zen_ble_adv_start(dev_name: char*) -> i32 {
     let rc2: i32 = ble_hci_simple(BLE_HCI_LE_SET_ADV_DATA, &ad[0], (u8)32);
     if rc2 != 0 { return rc2; }
 
-    // 3. LE Set Scan Response Data (0x2009): 16-bit Service UUIDs (0x180A Device Info, 0x181A Env Sensing)
+    // 3. LE Set Scan Response Data (0x2009): Complete 128-bit NUS Service UUID (6E400001-...)
     let sr: u8[32];
     i = 0;
     while i < 32 { sr[i] = (u8)0; i = i + 1; }
-    sr[0] = (u8)6;
-    sr[1] = (u8)5; sr[2] = (u8)0x03; // Complete List of 16-bit Service UUIDs
-    sr[3] = (u8)0x0A; sr[4] = (u8)0x18;
-    sr[5] = (u8)0x1A; sr[6] = (u8)0x18;
+    sr[0]  = (u8)18;
+    sr[1]  = (u8)17; sr[2]  = (u8)0x07; // Complete List of 128-bit Service UUIDs
+    sr[3]  = (u8)0x9E; sr[4]  = (u8)0xCA; sr[5]  = (u8)0xDC; sr[6]  = (u8)0x24;
+    sr[7]  = (u8)0x0E; sr[8]  = (u8)0xE5; sr[9]  = (u8)0xA9; sr[10] = (u8)0xE0;
+    sr[11] = (u8)0x93; sr[12] = (u8)0xF3; sr[13] = (u8)0xA3; sr[14] = (u8)0xB5;
+    sr[15] = (u8)0x01; sr[16] = (u8)0x00; sr[17] = (u8)0x40; sr[18] = (u8)0x6E;
     let _r3: i32 = ble_hci_simple(BLE_HCI_LE_SET_SCAN_RSP, &sr[0], (u8)32);
 
     // 4. LE Set Advertising Enable (0x200A)
