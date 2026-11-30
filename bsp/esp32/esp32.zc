@@ -803,7 +803,8 @@ fn bsp_shell_exec(cmd: char*, sensor_q: rtos::rtos_queue_t*, latest_temp: u32,
         bsp_uart_puts("  mem             - Run 0xDEADBEEF stack canary integrity check\n");
         bsp_uart_puts("  kv [...]        - Wear-leveled dual-bank NVS (set/get/del/list/stats/format)\n");
         bsp_uart_puts("  fs [...]        - Micro Flash Filesystem (ls/write/cat/rm/df/format)\n");
-        bsp_uart_puts("  ota [...]       - Streaming OTA Slot B verify & atomic Slot A apply\n");
+        bsp_uart_puts("  ota [...]       - Streaming OTA (status/verify/fetch/apply)\n");
+        bsp_uart_puts("  wifi/net/ping/dns/http/https/mqtt/ws/httpd/mdns - Wi-Fi & IoT stack (esp32-wifi)\n");
         bsp_uart_puts("  led on|off|toggle|blink - Control onboard LED (GPIO2)\n");
         bsp_uart_puts("  log on|off      - Enable/disable 1s periodic telemetry broadcast\n");
         bsp_uart_puts("  fault           - Inspect Xtensa exception / assert crash register record\n");
@@ -869,10 +870,10 @@ fn bsp_shell_exec(cmd: char*, sensor_q: rtos::rtos_queue_t*, latest_temp: u32,
         bsp_cmd_kv(cmd);
     } else if bsp_starts_with(cmd, "fs") && (cmd[2] == '\0' || cmd[2] == ' ') {
         bsp_cmd_fs(cmd);
-    } else if bsp_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
-        bsp_cmd_ota(cmd);
     } else if bsp_wifi_shell_cmd(cmd) {
         return;
+    } else if bsp_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
+        bsp_cmd_ota(cmd);
     } else if bsp_streq(cmd, "led on") || bsp_streq(cmd, "ledon") {
         *led_auto_blink = 0;
         bsp_set_led(true);
