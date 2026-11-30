@@ -84,14 +84,28 @@ fn ota_parse_sha256_hex(hex_str: char*, out32: u8*) -> bool {
     return true;
 }
 
+fn ota_header_valid(buf: u8*, len: u32) -> bool {
+    if len < 8 { return false; }
+    // 1. ESP32-C6 Direct-Boot magic (0xAEDB041D, 0xAEDB041D)
+    if ota_rd32(&buf[0]) == OTA_DIRECT_MAGIC && ota_rd32(&buf[4]) == OTA_DIRECT_MAGIC {
+        return true;
+    }
+    // 2. ESP32 / ESP-WROOM-32 0xE9 bootable image header (magic=0xE9, seg_cnt=1..16, entry in IRAM/IROM)
+    if len >= 24 && buf[0] == (u8)0xE9 && buf[1] >= (u8)1 && buf[1] <= (u8)16 {
+        let entry: u32 = ota_rd32(&buf[4]);
+        if entry >= 0x40080000 && entry < 0x40400000 {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn ota_flush_sector() -> i32 {
     if g_ota_buf_len == 0 { return 0; }
-    // Verify ESP32-C6 Direct-Boot header magic on sector 0 before writing to flash
+    // Verify ESP32-C6 Direct-Boot or ESP32 0xE9 header magic on sector 0 before writing to flash
     if g_ota_flushed_off == 0 {
-        if g_ota_buf_len < 8 ||
-           ota_rd32(&g_ota_sec_buf[0]) != OTA_DIRECT_MAGIC ||
-           ota_rd32(&g_ota_sec_buf[4]) != OTA_DIRECT_MAGIC {
-            return -10; // Invalid Direct-Boot header magic
+        if !ota_header_valid(&g_ota_sec_buf[0], g_ota_buf_len) {
+            return -10; // Invalid firmware image header magic
         }
     }
     let i: u32 = g_ota_buf_len;
@@ -228,8 +242,7 @@ fn zen_ota_verify_staged(out_size: u32*, out_sha256: u8*) -> bool {
             return false;
         }
         if off == 0 {
-            if ota_rd32(&g_ota_sec_buf[0]) != OTA_DIRECT_MAGIC ||
-               ota_rd32(&g_ota_sec_buf[4]) != OTA_DIRECT_MAGIC {
+            if !ota_header_valid(&g_ota_sec_buf[0], step) {
                 return false;
             }
         }
