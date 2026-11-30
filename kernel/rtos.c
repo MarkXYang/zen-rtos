@@ -40,6 +40,26 @@ void rtos_irq_restore(uint32_t flags) {
 static inline void rtos_trigger_pendsv(void) {
     CLINT_MSIP_REG = 1UL;
 }
+#elif defined(RTOS_ARCH_XTENSA)
+#define SCB_CFSR          ({ uint32_t _v; __asm volatile ("rsr %0, exccause" : "=r"(_v)); _v; })
+#define SCB_HFSR          ({ uint32_t _v; __asm volatile ("rsr %0, ps" : "=r"(_v)); _v; })
+#define SCB_MMFAR         ({ uint32_t _v; __asm volatile ("rsr %0, excvaddr" : "=r"(_v)); _v; })
+#define SCB_BFAR          ({ uint32_t _v; __asm volatile ("rsr %0, epc1" : "=r"(_v)); _v; })
+
+uint32_t rtos_irq_save(void) {
+    uint32_t flags;
+    __asm volatile ("rsil %0, 3" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+void rtos_irq_restore(uint32_t flags) {
+    __asm volatile ("wsr %0, ps\n\trsync" : : "r"(flags) : "memory");
+}
+
+static inline void rtos_trigger_pendsv(void) {
+    uint32_t sw_mask = (1UL << 7); // Xtensa Internal Software Interrupt #7 (Level 1)
+    __asm volatile ("wsr %0, intset\n\trsync" : : "r"(sw_mask) : "memory");
+}
 #else
 #define SCB_ICSR          (*(volatile uint32_t *)0xE000ED04)
 #define SCB_SHPR3         (*(volatile uint32_t *)0xE000ED20)
@@ -154,12 +174,16 @@ static void rtos_idle_task(void *arg) {
     (void)arg;
     while (1) {
 #ifndef RTOS_HOST_TEST
+#if defined(RTOS_ARCH_XTENSA)
+        __asm volatile ("waiti 0");
+#else
         __asm volatile ("wfi");
+#endif
 #endif
     }
 }
 
-static void rtos_task_exit_hook(void) {
+void rtos_task_exit_hook(void) {
     // If a task function returns, halt and suspend it
     uint32_t flags = rtos_irq_save();
     if (current_tcb) {
@@ -268,6 +292,22 @@ tcb_t *rtos_task_create_ex(rtos_task_func_t func, void *arg, uint32_t priority,
     sp[1] = 0x00001880UL;                             // mstatus: MPP=3 (M-mode), MPIE=1
     sp[2] = (uint32_t)(uintptr_t)rtos_task_exit_hook; // x1 (ra): Clean exit hook
     sp[9] = (uint32_t)(uintptr_t)arg;                 // x10 (a0): void *arg parameter
+    t->sp = sp;
+#elif defined(RTOS_ARCH_XTENSA) && !defined(RTOS_HOST_TEST)
+    // Align to 16 bytes per Xtensa Windowed ABI and build 32-word (128-byte) initial frame.
+    // Reserve 16 bytes at top of stack as an empty caller base save area.
+    extern void xtensa_task_exit_trampoline(void);
+    uint32_t *top = (uint32_t *)(((uintptr_t)&stack_buf[stack_size_words - 1]) & ~0xFUL);
+    top -= 4;
+    uint32_t *sp = top - 32;
+    for (int i = 0; i < 32; i++) {
+        sp[i] = 0x00000000;
+    }
+    sp[0] = (uint32_t)(uintptr_t)func;                                              // PC (EPC1): task entry
+    sp[1] = 0x00050020UL;                                                           // PS: WOE=1, CALLINC=1 (call4), UM=1
+    sp[3] = (uint32_t)(uintptr_t)top;                                               // a1: caller SP before entry rotates
+    sp[6] = (1UL << 30) | ((uint32_t)(uintptr_t)xtensa_task_exit_trampoline & 0x3FFFFFFFUL); // a4 -> callee a0 (retw target)
+    sp[8] = (uint32_t)(uintptr_t)arg;                                               // a6 -> callee a2 (void *arg)
     t->sp = sp;
 #else
     // Point to top of stack, aligned to 8 bytes
@@ -911,6 +951,8 @@ void rtos_fault_capture(uint32_t *fault_sp) {
 extern void rtos_start_first_task(uint32_t *sp);
 #ifdef RTOS_ARCH_RISCV
 extern void bsp_start_mtimer(uint32_t cpu_freq_hz, uint32_t tick_freq_hz);
+#elif defined(RTOS_ARCH_XTENSA)
+extern void bsp_start_ccount_timer(uint32_t cpu_freq_hz, uint32_t tick_freq_hz);
 #endif
 
 void rtos_start(uint32_t cpu_freq_hz, uint32_t tick_freq_hz) {
@@ -931,6 +973,13 @@ void rtos_start(uint32_t cpu_freq_hz, uint32_t tick_freq_hz) {
     // Enable CLINT Machine Software Interrupt (MSIE = bit 3) & Machine Timer Interrupt (MTIE = bit 7)
     uint32_t mie_mask = (1UL << 3) | (1UL << 7);
     __asm volatile ("csrs mie, %0" : : "r"(mie_mask));
+#elif defined(RTOS_ARCH_XTENSA)
+    bsp_start_ccount_timer(cpu_freq_hz, tick_freq_hz);
+    // Enable Xtensa Core Timer0 (IRQ 6) & Software Interrupt SW1 (IRQ 7), preserving UART0 etc.
+    uint32_t cur_en;
+    __asm volatile ("rsr %0, intenable" : "=r"(cur_en));
+    cur_en |= (1UL << 6) | (1UL << 7);
+    __asm volatile ("wsr %0, intenable\n\trsync" : : "r"(cur_en));
 #else
     // Set PendSV priority to lowest (0xFF)
     SCB_SHPR3 |= (0xFFUL << 16);
