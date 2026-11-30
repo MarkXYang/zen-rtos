@@ -3,6 +3,29 @@
 
 import "rtos.h" as rtos;
 
+// ZenKV / ZenFS / ZenOTA C APIs (storage/zen_kv.zc, storage/zen_fs.zc, ota/zen_ota.zc)
+extern fn zen_kv_init() -> i32;
+extern fn zen_kv_format() -> i32;
+extern fn zen_kv_set(key: char*, val: u8*, len: u16) -> i32;
+extern fn zen_kv_get(key: char*, out: u8*, cap: u16) -> i32;
+extern fn zen_kv_del(key: char*) -> i32;
+extern fn zen_kv_count() -> u32;
+extern fn zen_kv_get_key_at(idx: u32, out_key: char*, cap: usize, out_vlen: u16*) -> bool;
+extern fn zen_kv_used_bytes() -> u32;
+extern fn zen_kv_active_bank() -> u32;
+extern fn zen_kv_generation() -> u32;
+
+extern fn zen_fs_init() -> i32;
+extern fn zen_fs_format() -> i32;
+extern fn zen_fs_write(name: char*, data: u8*, len: u32) -> i32;
+extern fn zen_fs_read(name: char*, out: u8*, cap: u32) -> i32;
+extern fn zen_fs_remove(name: char*) -> i32;
+extern fn zen_fs_count() -> u32;
+extern fn zen_fs_get_entry(idx: u32, out_name: char*, cap: usize, out_size: u32*) -> bool;
+
+extern fn zen_ota_verify_staged(out_size: u32*, out_sha256: u8*) -> bool;
+extern fn zen_ota_apply() -> i32;
+
 // 1. DPORT System & Interrupt Matrix Registers (Base 0x3FF00000)
 def DPORT_APPCPU_CTRL_A_ADDR: u32      = 0x3FF0002C; // Bit 0 = APPCPU_RESETTING
 def DPORT_APPCPU_CTRL_B_ADDR: u32      = 0x3FF00030; // Bit 0 = APPCPU_CLKGATE_EN
@@ -406,6 +429,308 @@ fn bsp_streq(a: char*, b: char*) -> bool {
     return a[i] == b[i];
 }
 
+fn bsp_starts_with(s: char*, prefix: char*) -> bool {
+    let i: u32 = 0;
+    while prefix[i] != '\0' {
+        if s[i] != prefix[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn bsp_copy_token(s: char*, dst: char*, cap: u32) -> u32 {
+    let i: u32 = 0;
+    while s[i] == ' ' || s[i] == '\t' {
+        i = i + 1;
+    }
+    let out: u32 = 0;
+    while s[i] != '\0' && s[i] != ' ' && s[i] != '\t' && (out + 1) < cap {
+        dst[out] = s[i];
+        out = out + 1;
+        i = i + 1;
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+fn bsp_skip_token(s: char*) -> char* {
+    let i: u32 = 0;
+    while s[i] == ' ' || s[i] == '\t' {
+        i = i + 1;
+    }
+    while s[i] != '\0' && s[i] != ' ' && s[i] != '\t' {
+        i = i + 1;
+    }
+    while s[i] == ' ' || s[i] == '\t' {
+        i = i + 1;
+    }
+    return &s[i];
+}
+
+fn bsp_put_i32(v: i32) {
+    if v < 0 {
+        bsp_uart_putc('-');
+        bsp_uart_putdec((u32)(0 - v));
+    } else {
+        bsp_uart_putdec((u32)v);
+    }
+}
+
+fn bsp_put_hex_bytes(buf: u8*, len: u32) {
+    let hex: char* = "0123456789abcdef";
+    let i: u32 = 0;
+    while i < len {
+        let b: u32 = (u32)buf[i];
+        bsp_uart_putc(hex[(b >> 4) & 0xF]);
+        bsp_uart_putc(hex[b & 0xF]);
+        i = i + 1;
+    }
+}
+
+fn bsp_cmd_kv(cmd: char*) {
+    if bsp_starts_with(cmd, "kv stats") || cmd[2] == '\0' {
+        let cnt: u32 = zen_kv_count();
+        bsp_uart_puts("[kv] Keys  : ");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts(" / 32\n[kv] Bank  : ");
+        bsp_uart_putdec(zen_kv_active_bank());
+        bsp_uart_puts(" (gen=");
+        bsp_uart_putdec(zen_kv_generation());
+        bsp_uart_puts(", used=");
+        bsp_uart_putdec(zen_kv_used_bytes());
+        bsp_uart_puts(" / 65536 B)\n");
+        return;
+    }
+    if bsp_starts_with(cmd, "kv format") {
+        if zen_kv_format() == 0 {
+            bsp_uart_puts("[kv] Dual-bank NVS formatted (0x3E0000..0x3FFFFF).\n");
+        } else {
+            bsp_uart_puts("[kv] Format failed.\n");
+        }
+        return;
+    }
+    if bsp_starts_with(cmd, "kv list") {
+        let cnt: u32 = zen_kv_count();
+        bsp_uart_puts("[kv] Stored keys (");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts("):\n");
+        let i: u32 = 0;
+        while i < cnt {
+            let k: char[32];
+            let vlen: u16 = 0;
+            if zen_kv_get_key_at(i, &k[0], 32, &vlen) {
+                bsp_uart_puts("  ");
+                bsp_uart_puts(&k[0]);
+                bsp_uart_puts(" (");
+                bsp_uart_putdec((u32)vlen);
+                bsp_uart_puts(" B)\n");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if bsp_starts_with(cmd, "kv set ") {
+        let key: char[32];
+        if bsp_copy_token(&cmd[7], &key[0], 32) == 0 {
+            bsp_uart_puts("Usage: kv set <key> <value>\n");
+            return;
+        }
+        let val: char* = bsp_skip_token(&cmd[7]);
+        let vlen: u16 = 0;
+        while val[vlen] != '\0' && vlen < (u16)255 {
+            vlen = vlen + (u16)1;
+        }
+        let rc: i32 = zen_kv_set(&key[0], (u8*)val, vlen);
+        if rc == 0 {
+            bsp_uart_puts("[kv] Saved '");
+            bsp_uart_puts(&key[0]);
+            bsp_uart_puts("' (");
+            bsp_uart_putdec((u32)vlen);
+            bsp_uart_puts(" B)\n");
+        } else {
+            bsp_uart_puts("[kv] Set failed (err=");
+            bsp_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if bsp_starts_with(cmd, "kv get ") {
+        let key: char[32];
+        if bsp_copy_token(&cmd[7], &key[0], 32) == 0 {
+            bsp_uart_puts("Usage: kv get <key>\n");
+            return;
+        }
+        let vbuf: u8[256];
+        let n: i32 = zen_kv_get(&key[0], &vbuf[0], (u16)255);
+        if n < 0 {
+            bsp_uart_puts("[kv] Key not found.\n");
+            return;
+        }
+        bsp_uart_puts("[kv] ");
+        bsp_uart_puts(&key[0]);
+        bsp_uart_puts(" = ");
+        let i: i32 = 0;
+        while i < n {
+            let b: u8 = vbuf[i];
+            if b >= (u8)32 && b <= (u8)126 {
+                bsp_uart_putc((char)b);
+            } else {
+                bsp_uart_putc('.');
+            }
+            i = i + 1;
+        }
+        bsp_uart_puts("\n");
+        return;
+    }
+    if bsp_starts_with(cmd, "kv del ") {
+        let key: char[32];
+        if bsp_copy_token(&cmd[7], &key[0], 32) == 0 {
+            bsp_uart_puts("Usage: kv del <key>\n");
+            return;
+        }
+        if zen_kv_del(&key[0]) == 0 {
+            bsp_uart_puts("[kv] Deleted '");
+            bsp_uart_puts(&key[0]);
+            bsp_uart_puts("'.\n");
+        } else {
+            bsp_uart_puts("[kv] Key not found.\n");
+        }
+        return;
+    }
+    bsp_uart_puts("Usage: kv [set <k> <v> | get <k> | del <k> | list | stats | format]\n");
+}
+
+fn bsp_cmd_fs(cmd: char*) {
+    if bsp_starts_with(cmd, "fs ls") || cmd[2] == '\0' {
+        let cnt: u32 = zen_fs_count();
+        bsp_uart_puts("[fs] Files (");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts(" / 32):\n");
+        let i: u32 = 0;
+        while i < cnt {
+            let name: char[48];
+            let sz: u32 = 0;
+            if zen_fs_get_entry(i, &name[0], 48, &sz) {
+                bsp_uart_puts("  ");
+                bsp_uart_puts(&name[0]);
+                bsp_uart_puts("  (");
+                bsp_uart_putdec(sz);
+                bsp_uart_puts(" B)\n");
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if bsp_starts_with(cmd, "fs df") {
+        let cnt: u32 = zen_fs_count();
+        bsp_uart_puts("[fs] Partition : 0x300000..0x31FFFF (128 KB, 32 x 4 KB slots)\n[fs] Used      : ");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts(" / 32 slots (");
+        bsp_uart_putdec(cnt * 4);
+        bsp_uart_puts(" KB)\n");
+        return;
+    }
+    if bsp_starts_with(cmd, "fs format") {
+        if zen_fs_format() == 0 {
+            bsp_uart_puts("[fs] ZenFS formatted (32 sectors erased).\n");
+        } else {
+            bsp_uart_puts("[fs] Format failed.\n");
+        }
+        return;
+    }
+    if bsp_starts_with(cmd, "fs write ") {
+        let name: char[48];
+        if bsp_copy_token(&cmd[9], &name[0], 48) == 0 {
+            bsp_uart_puts("Usage: fs write <name> <text>\n");
+            return;
+        }
+        let text: char* = bsp_skip_token(&cmd[9]);
+        let tlen: u32 = 0;
+        while text[tlen] != '\0' && tlen < 255 {
+            tlen = tlen + 1;
+        }
+        let rc: i32 = zen_fs_write(&name[0], (u8*)text, tlen);
+        if rc >= 0 {
+            bsp_uart_puts("[fs] Wrote '");
+            bsp_uart_puts(&name[0]);
+            bsp_uart_puts("' (");
+            bsp_uart_putdec((u32)rc);
+            bsp_uart_puts(" B)\n");
+        } else {
+            bsp_uart_puts("[fs] Write failed (err=");
+            bsp_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    if bsp_starts_with(cmd, "fs cat ") {
+        let name: char[48];
+        if bsp_copy_token(&cmd[7], &name[0], 48) == 0 {
+            bsp_uart_puts("Usage: fs cat <name>\n");
+            return;
+        }
+        let fbuf: u8[256];
+        let n: i32 = zen_fs_read(&name[0], &fbuf[0], 255);
+        if n < 0 {
+            bsp_uart_puts("[fs] File not found.\n");
+            return;
+        }
+        let i: i32 = 0;
+        while i < n {
+            bsp_uart_putc((char)fbuf[i]);
+            i = i + 1;
+        }
+        bsp_uart_puts("\n");
+        return;
+    }
+    if bsp_starts_with(cmd, "fs rm ") {
+        let name: char[48];
+        if bsp_copy_token(&cmd[6], &name[0], 48) == 0 {
+            bsp_uart_puts("Usage: fs rm <name>\n");
+            return;
+        }
+        if zen_fs_remove(&name[0]) == 0 {
+            bsp_uart_puts("[fs] Removed '");
+            bsp_uart_puts(&name[0]);
+            bsp_uart_puts("'.\n");
+        } else {
+            bsp_uart_puts("[fs] File not found.\n");
+        }
+        return;
+    }
+    bsp_uart_puts("Usage: fs [ls | write <name> <text> | cat <name> | rm <name> | df | format]\n");
+}
+
+fn bsp_cmd_ota(cmd: char*) {
+    if bsp_starts_with(cmd, "ota status") || bsp_starts_with(cmd, "ota verify") || cmd[3] == '\0' {
+        let sz: u32 = 0;
+        let digest: u8[32];
+        if zen_ota_verify_staged(&sz, &digest[0]) {
+            bsp_uart_puts("[ota] Slot B  : VERIFIED (size=");
+            bsp_uart_putdec(sz);
+            bsp_uart_puts(" B)\n[ota] SHA-256 : ");
+            bsp_put_hex_bytes(&digest[0], 32);
+            bsp_uart_puts("\n[ota] Action  : Run 'ota apply' to flash Slot A (0x1000) & reboot.\n");
+        } else {
+            bsp_uart_puts("[ota] Slot B  : EMPTY / UNVERIFIED (0x180000..0x2FFFFF)\n");
+        }
+        return;
+    }
+    if bsp_starts_with(cmd, "ota apply") {
+        bsp_uart_puts("[ota] Committing verified Slot B -> Slot A (0x1000) & rebooting...\n");
+        let rc: i32 = zen_ota_apply();
+        if rc != 0 {
+            bsp_uart_puts("[ota] Apply failed (err=");
+            bsp_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return;
+    }
+    bsp_uart_puts("Usage: ota [status | verify | apply]\n");
+}
+
 fn bsp_shell_prompt() {
     bsp_uart_puts("zensh> ");
 }
@@ -464,6 +789,9 @@ fn bsp_shell_exec(cmd: char*, sensor_q: rtos::rtos_queue_t*, latest_temp: u32,
         bsp_uart_puts("  trace           - Dump last 20 kernel trace ring-buffer events\n");
         bsp_uart_puts("  sensor          - Show latest sensor reading & IPC queue depth\n");
         bsp_uart_puts("  mem             - Run 0xDEADBEEF stack canary integrity check\n");
+        bsp_uart_puts("  kv [...]        - Wear-leveled dual-bank NVS (set/get/del/list/stats/format)\n");
+        bsp_uart_puts("  fs [...]        - Micro Flash Filesystem (ls/write/cat/rm/df/format)\n");
+        bsp_uart_puts("  ota [...]       - Streaming OTA Slot B verify & atomic Slot A apply\n");
         bsp_uart_puts("  led on|off|toggle|blink - Control onboard LED (GPIO2)\n");
         bsp_uart_puts("  log on|off      - Enable/disable 1s periodic telemetry broadcast\n");
         bsp_uart_puts("  fault           - Inspect Xtensa exception / assert crash register record\n");
@@ -525,6 +853,12 @@ fn bsp_shell_exec(cmd: char*, sensor_q: rtos::rtos_queue_t*, latest_temp: u32,
             }
             id = id + 1;
         }
+    } else if bsp_starts_with(cmd, "kv") && (cmd[2] == '\0' || cmd[2] == ' ') {
+        bsp_cmd_kv(cmd);
+    } else if bsp_starts_with(cmd, "fs") && (cmd[2] == '\0' || cmd[2] == ' ') {
+        bsp_cmd_fs(cmd);
+    } else if bsp_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
+        bsp_cmd_ota(cmd);
     } else if bsp_streq(cmd, "led on") || bsp_streq(cmd, "ledon") {
         *led_auto_blink = 0;
         bsp_set_led(true);

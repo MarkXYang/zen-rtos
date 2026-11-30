@@ -372,7 +372,12 @@ $(BUILD_DIR)/zen_rtos_esp32.elf: kernel/rtos.c \
                                  arch/xtensa/lx6/vectors.S \
                                  arch/xtensa/lx6/context.S \
                                  bsp/esp32/startup.S \
+                                 bsp/esp32/flash_hal.c \
                                  $(BUILD_DIR)/esp32_zc.c \
+                                 $(BUILD_DIR)/zen_kv_zc.c \
+                                 $(BUILD_DIR)/zen_fs_zc.c \
+                                 $(BUILD_DIR)/zen_ota_zc.c \
+                                 $(BUILD_DIR)/zen_tls_crypto_zc.c \
                                  app/main_zc.c \
                                  bsp/esp32/link.ld
 	@if [ ! -x "$(XTENSA_CC)" ] && ! command -v "$(XTENSA_CC)" >/dev/null 2>&1; then \
