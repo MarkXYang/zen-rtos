@@ -312,3 +312,19 @@ bsp_xtensa_fault_print:
 bsp_xtensa_irq_dispatch:
     entry   a1, 16
     retw
+
+/* Weak default Wi-Fi IRQ & shell hooks (overridden in esp32-wifi builds) */
+    .align 4
+    .weak bsp_wifi_irq_dispatch
+    .type bsp_wifi_irq_dispatch, @function
+bsp_wifi_irq_dispatch:
+    entry   a1, 16
+    retw
+
+    .align 4
+    .weak bsp_wifi_shell_cmd
+    .type bsp_wifi_shell_cmd, @function
+bsp_wifi_shell_cmd:
+    entry   a1, 16
+    movi    a2, 0
+    retw

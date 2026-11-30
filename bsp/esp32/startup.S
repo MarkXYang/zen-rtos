@@ -6,9 +6,12 @@
     .section .iram0.text, "ax"
     .literal_position
     .align 4
+    .global zen_esp32_start
+    .type zen_esp32_start, @function
     .global _start
     .type _start, @function
 
+zen_esp32_start:
 _start:
     /* 1. Mask all Level 1..3 interrupts & establish clean Windowed ABI state */
     movi    a0, 0
@@ -45,12 +48,22 @@ _start:
     addi    a2, a2, 4
     j       1b
 2:
-    /* 5. Park APP_CPU, unlock & disable boot watchdogs (TIMG0, TIMG1, RTC WDT) */
+    /* 5. Optional Flash Cache MMU XIP init (runs from IRAM before any IROM/DROM access) */
+    call4   bsp_init_xip_cache
+
+    /* 6. Park APP_CPU, unlock & disable boot watchdogs (TIMG0, TIMG1, RTC WDT) */
     call4   bsp_early_init
 
-    /* 6. Enter Zen-C application main() */
+    /* 7. Enter Zen-C application main() */
     call4   main
 
 3:
     waiti   0
     j       3b
+
+    .align 4
+    .weak bsp_init_xip_cache
+    .type bsp_init_xip_cache, @function
+bsp_init_xip_cache:
+    entry   a1, 16
+    retw

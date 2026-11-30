@@ -1,0 +1,288 @@
+// ZenRTOS ESP-WROOM-32 Wi-Fi & ZenNet Interactive Shell Module in Zen-C (Phase 7)
+
+import "rtos.h" as rtos;
+
+extern fn bsp_uart_putc(c: char);
+extern fn bsp_uart_puts(s: char*);
+extern fn bsp_uart_putdec(val: u32);
+extern fn bsp_uart_puthex(val: u32);
+extern fn bsp_starts_with(s: char*, prefix: char*) -> bool;
+extern fn bsp_copy_token(s: char*, dst: char*, cap: u32) -> u32;
+extern fn bsp_skip_token(s: char*) -> char*;
+extern fn bsp_put_i32(v: i32);
+
+extern fn wifi_drv_read_mac(mac_out: u8*);
+extern fn wifi_drv_init() -> i32;
+extern fn wifi_drv_scan_and_print(out_count: u16*) -> i32;
+extern fn wifi_drv_connect(ssid: char*, pass: char*) -> i32;
+extern fn wifi_drv_disconnect() -> i32;
+extern fn wifi_drv_get_state() -> i32;
+extern fn wifi_drv_get_ssid() -> char*;
+extern fn wifi_drv_free_heap() -> u32;
+extern fn wifi_drv_l2_rx_count() -> u32;
+extern fn wifi_drv_l2_tx_count() -> u32;
+extern fn wifi_drv_get_ap_info(out_rssi: i8*, out_chan: u8*, out_bssid: u8*) -> i32;
+
+extern fn zen_net_get_ip() -> u32;
+extern fn zen_net_get_netmask() -> u32;
+extern fn zen_net_get_gateway() -> u32;
+extern fn zen_net_get_dns() -> u32;
+extern fn zen_net_is_up() -> bool;
+extern fn zen_ip4_parse(s: char*, out_ip: u32*) -> bool;
+extern fn zen_ip4_format(ip: u32, buf: char*, cap: usize);
+extern fn zen_net_ping(dst_ip: u32, seq: u16, timeout_ms: u32, out_rtt_ms: u32*, out_ttl: u8*) -> bool;
+extern fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
+extern fn zen_http_get(host: char*, port: u16, path: char*, out_buf: char*, cap: usize, timeout_ms: u32) -> i32;
+
+fn wifi_put_hex_byte(b: u8) {
+    let hex: char* = "0123456789ABCDEF";
+    bsp_uart_putc(hex[(b >> 4) & 0xF]);
+    bsp_uart_putc(hex[b & 0xF]);
+}
+
+fn wifi_print_mac(mac: u8*) {
+    let i: u32 = 0;
+    while i < 6 {
+        if i > 0 {
+            bsp_uart_putc(':');
+        }
+        wifi_put_hex_byte(mac[i]);
+        i = i + 1;
+    }
+}
+
+fn wifi_print_ip(ip: u32) {
+    let buf: char[20];
+    zen_ip4_format(ip, &buf[0], 20);
+    bsp_uart_puts(&buf[0]);
+}
+
+fn wifi_parse_u32(s: char*) -> u32 {
+    let v: u32 = 0;
+    let i: u32 = 0;
+    while s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + (u32)(s[i] - '0');
+        i = i + 1;
+    }
+    return v;
+}
+
+@used
+fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
+    if bsp_starts_with(cmd, "wifi") && (cmd[4] == '\0' || cmd[4] == ' ') {
+        if bsp_starts_with(cmd, "wifi mac") {
+            let mac: u8[6];
+            wifi_drv_read_mac(&mac[0]);
+            bsp_uart_puts("ESP-WROOM-32 Factory STA MAC: ");
+            wifi_print_mac(&mac[0]);
+            bsp_uart_puts("\n");
+            return true;
+        }
+        if bsp_starts_with(cmd, "wifi init") {
+            bsp_uart_puts("[wifi] Initializing 160 MHz PLL, PHY RF & 802.11 STA...\n");
+            let rc: i32 = wifi_drv_init();
+            if rc == 0 {
+                bsp_uart_puts("[wifi] Ready (Free SRAM1 Heap=");
+                bsp_uart_putdec(wifi_drv_free_heap());
+                bsp_uart_puts(" B)\n");
+            } else {
+                bsp_uart_puts("[wifi] Init failed (err=");
+                bsp_put_i32(rc);
+                bsp_uart_puts(")\n");
+            }
+            return true;
+        }
+        if bsp_starts_with(cmd, "wifi scan") {
+            bsp_uart_puts("[wifi] Scanning 2.4 GHz 802.11b/g/n channels...\n");
+            let cnt: u16 = 0;
+            let rc: i32 = wifi_drv_scan_and_print(&cnt);
+            if rc == 0 {
+                bsp_uart_puts("[wifi] Scan complete: ");
+                bsp_uart_putdec((u32)cnt);
+                bsp_uart_puts(" AP(s) found.\n");
+            } else {
+                bsp_uart_puts("[wifi] Scan failed (err=");
+                bsp_put_i32(rc);
+                bsp_uart_puts(")\n");
+            }
+            return true;
+        }
+        if bsp_starts_with(cmd, "wifi connect ") {
+            let ssid: char[33];
+            let pass: char[65];
+            if bsp_copy_token(&cmd[13], &ssid[0], 33) == 0 {
+                bsp_uart_puts("Usage: wifi connect <ssid> [password]\n");
+                return true;
+            }
+            let rest: char* = bsp_skip_token(&cmd[13]);
+            bsp_copy_token(rest, &pass[0], 65);
+            bsp_uart_puts("[wifi] Connecting to '");
+            bsp_uart_puts(&ssid[0]);
+            bsp_uart_puts("'...\n");
+            let rc: i32 = wifi_drv_connect(&ssid[0], &pass[0]);
+            if rc != 0 {
+                bsp_uart_puts("[wifi] Connect failed (err=");
+                bsp_put_i32(rc);
+                bsp_uart_puts(")\n");
+            }
+            return true;
+        }
+        if bsp_starts_with(cmd, "wifi disconnect") {
+            let _rc: i32 = wifi_drv_disconnect();
+            bsp_uart_puts("[wifi] Disconnected.\n");
+            return true;
+        }
+        if bsp_starts_with(cmd, "wifi status") || cmd[4] == '\0' {
+            let mac: u8[6];
+            wifi_drv_read_mac(&mac[0]);
+            let st: i32 = wifi_drv_get_state();
+            bsp_uart_puts("[wifi] MAC   : ");
+            wifi_print_mac(&mac[0]);
+            bsp_uart_puts("\n[wifi] State : ");
+            if st == 0 {
+                bsp_uart_puts("UNINIT");
+            } else if st == 1 {
+                bsp_uart_puts("IDLE");
+            } else if st == 2 {
+                bsp_uart_puts("SCANNING");
+            } else if st == 3 {
+                bsp_uart_puts("CONNECTING");
+            } else if st == 4 {
+                bsp_uart_puts("CONNECTED");
+            }
+            bsp_uart_puts(" | Heap=");
+            bsp_uart_putdec(wifi_drv_free_heap());
+            bsp_uart_puts(" B | RX=");
+            bsp_uart_putdec(wifi_drv_l2_rx_count());
+            bsp_uart_puts(" TX=");
+            bsp_uart_putdec(wifi_drv_l2_tx_count());
+            bsp_uart_puts("\n");
+            if st == 4 {
+                let rssi: i8 = 0;
+                let ch: u8 = 0;
+                let bssid: u8[6];
+                if wifi_drv_get_ap_info(&rssi, &ch, &bssid[0]) == 0 {
+                    bsp_uart_puts("[wifi] AP    : ");
+                    bsp_uart_puts(wifi_drv_get_ssid());
+                    bsp_uart_puts(" (ch=");
+                    bsp_uart_putdec((u32)ch);
+                    bsp_uart_puts(", rssi=");
+                    bsp_put_i32((i32)rssi);
+                    bsp_uart_puts(" dBm, bssid=");
+                    wifi_print_mac(&bssid[0]);
+                    bsp_uart_puts(")\n");
+                }
+            }
+            return true;
+        }
+        bsp_uart_puts("Usage: wifi [mac | init | scan | connect <ssid> [pass] | status | disconnect]\n");
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "net") && (cmd[3] == '\0' || cmd[3] == ' ') {
+        bsp_uart_puts("[net] DHCP : ");
+        if zen_net_is_up() {
+            bsp_uart_puts("BOUND\n");
+        } else {
+            bsp_uart_puts("UNBOUND\n");
+        }
+        bsp_uart_puts("[net] IP   : "); wifi_print_ip(zen_net_get_ip());
+        bsp_uart_puts("  Mask: "); wifi_print_ip(zen_net_get_netmask()); bsp_uart_puts("\n");
+        bsp_uart_puts("[net] GW   : "); wifi_print_ip(zen_net_get_gateway());
+        bsp_uart_puts("  DNS : "); wifi_print_ip(zen_net_get_dns()); bsp_uart_puts("\n");
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "dns ") {
+        let host: char[64];
+        if bsp_copy_token(&cmd[4], &host[0], 64) == 0 {
+            bsp_uart_puts("Usage: dns <hostname>\n");
+            return true;
+        }
+        let ip: u32 = 0;
+        if zen_dns_resolve(&host[0], &ip, 3000) {
+            bsp_uart_puts("[dns] ");
+            bsp_uart_puts(&host[0]);
+            bsp_uart_puts(" -> ");
+            wifi_print_ip(ip);
+            bsp_uart_puts("\n");
+        } else {
+            bsp_uart_puts("[dns] Resolution failed.\n");
+        }
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "ping ") {
+        let target: char[64];
+        if bsp_copy_token(&cmd[5], &target[0], 64) == 0 {
+            bsp_uart_puts("Usage: ping <ip|hostname>\n");
+            return true;
+        }
+        let ip: u32 = 0;
+        if !zen_ip4_parse(&target[0], &ip) {
+            if !zen_dns_resolve(&target[0], &ip, 3000) {
+                bsp_uart_puts("[ping] Could not resolve host.\n");
+                return true;
+            }
+        }
+        let seq: u16 = 1;
+        while seq <= (u16)4 {
+            let rtt: u32 = 0;
+            let ttl: u8 = 0;
+            if zen_net_ping(ip, seq, 1000, &rtt, &ttl) {
+                bsp_uart_puts("[ping] Reply from ");
+                wifi_print_ip(ip);
+                bsp_uart_puts(" seq=");
+                bsp_uart_putdec((u32)seq);
+                bsp_uart_puts(" time=");
+                bsp_uart_putdec(rtt);
+                bsp_uart_puts(" ms\n");
+            } else {
+                bsp_uart_puts("[ping] Request timed out (seq=");
+                bsp_uart_putdec((u32)seq);
+                bsp_uart_puts(")\n");
+            }
+            seq = seq + (u16)1;
+            rtos::rtos_delay(250);
+        }
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "http ") {
+        let host: char[64];
+        let port_s: char[12];
+        let path: char[64];
+        if bsp_copy_token(&cmd[5], &host[0], 64) == 0 {
+            bsp_uart_puts("Usage: http <host> [port] [path]\n");
+            return true;
+        }
+        let p1: char* = bsp_skip_token(&cmd[5]);
+        let port: u16 = (u16)80;
+        if bsp_copy_token(p1, &port_s[0], 12) > 0 {
+            let pv: u32 = wifi_parse_u32(&port_s[0]);
+            if pv > 0 && pv <= 65535 {
+                port = (u16)pv;
+            }
+            let p2: char* = bsp_skip_token(p1);
+            if bsp_copy_token(p2, &path[0], 64) == 0 {
+                path[0] = '/'; path[1] = '\0';
+            }
+        } else {
+            path[0] = '/'; path[1] = '\0';
+        }
+        let resp: char[512];
+        let n: i32 = zen_http_get(&host[0], port, &path[0], &resp[0], 511, 5000);
+        if n > 0 {
+            resp[n] = '\0';
+            bsp_uart_puts(&resp[0]);
+            bsp_uart_puts("\n");
+        } else {
+            bsp_uart_puts("[http] Request failed (err=");
+            bsp_put_i32(n);
+            bsp_uart_puts(")\n");
+        }
+        return true;
+    }
+
+    return false;
+}

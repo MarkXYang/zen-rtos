@@ -9,7 +9,7 @@
  *      ROM boot from Flash @ 0x1000 or direct --ram upload with zero 2nd-stage loader.)
  */
 
-ENTRY(_start)
+ENTRY(zen_esp32_start)
 
 MEMORY
 {

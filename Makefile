@@ -106,9 +106,35 @@ CFLAGS_ESP32    ?= -mlongcalls -mtext-section-literals -mabi=windowed \
 
 LDFLAGS_ESP32   ?= -nostdlib -Wl,-T,bsp/esp32/link.ld -Wl,--gc-sections
 
+# ESP-WROOM-32 Wi-Fi Build Flags (Flash Cache MMU XIP + Espressif ESP32 Wi-Fi/PHY/RTC blobs)
+ESP32_WIFI_DIR  := third_party/esp32_wifi
+CFLAGS_ESP32_WIFI ?= -mlongcalls -mtext-section-literals -mabi=windowed \
+                     -O2 -Wall -Wextra -ffreestanding \
+                     -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+                     -Wno-incompatible-pointer-types \
+                     -DRTOS_ARCH_XTENSA -DZC_FUNC= -DZC_GLOBAL= \
+                     -Ikernel/include -Ibsp/esp32 -Ibsp/esp32c6 -Inet/include -Istorage/include -Iota/include -I$(ESP32_WIFI_DIR)/include -Iarch/xtensa/lx6 \
+                     -fdata-sections -ffunction-sections
+
+LDFLAGS_ESP32_WIFI ?= -nostdlib \
+                      -Wl,-T,bsp/esp32/link_wifi.ld \
+                      -Wl,-T,$(ESP32_WIFI_DIR)/ld/esp32.rom.ld \
+                      -Wl,-T,$(ESP32_WIFI_DIR)/ld/esp32.rom.api.ld \
+                      -Wl,-T,$(ESP32_WIFI_DIR)/ld/esp32.rom.libgcc.ld \
+                      -Wl,--gc-sections
+
+ESP32_WIFI_LIBS := -Wl,--start-group \
+                   $(ESP32_WIFI_DIR)/lib/libnet80211.a \
+                   $(ESP32_WIFI_DIR)/lib/libpp.a \
+                   $(ESP32_WIFI_DIR)/lib/libcore.a \
+                   $(ESP32_WIFI_DIR)/lib/libcoexist.a \
+                   $(ESP32_WIFI_DIR)/lib/libphy.a \
+                   $(ESP32_WIFI_DIR)/lib/librtc.a \
+                   -Wl,--end-group
+
 BUILD_DIR     := build
 
-.PHONY: all build esp32c6 esp32c6-wifi esp32 rt1021 test zenc flash flash-esp32c6 flash-esp32c6-wifi flash-esp32 flash-rt1021 shell shell-esp32c6 shell-esp32 shell-rt1021 clean
+.PHONY: all build esp32c6 esp32c6-wifi esp32 esp32-wifi rt1021 test zenc flash flash-esp32c6 flash-esp32c6-wifi flash-esp32 flash-esp32-wifi flash-rt1021 shell shell-esp32c6 shell-esp32 shell-rt1021 clean
 
 all: build
 
@@ -257,6 +283,16 @@ $(BUILD_DIR)/esp32_zc.c: bsp/esp32/esp32.zc kernel/include/rtos.h
 	@echo "--- Transpiling Zen-C ESP-WROOM-32 BSP (bsp/esp32/esp32.zc) to C ---"
 	$(ZC) transpile --freestanding bsp/esp32/esp32.zc -Ikernel/include -o $(BUILD_DIR)/esp32_zc.c
 
+$(BUILD_DIR)/esp32_wifi_heap_zc.c: bsp/esp32/wifi_heap.zc kernel/include/rtos.h
+	@mkdir -p $(BUILD_DIR)
+	@echo "--- Transpiling Zen-C ESP-WROOM-32 Wi-Fi Heap (bsp/esp32/wifi_heap.zc) to C ---"
+	$(ZC) transpile --freestanding bsp/esp32/wifi_heap.zc -Ikernel/include -o $(BUILD_DIR)/esp32_wifi_heap_zc.c
+
+$(BUILD_DIR)/esp32_wifi_zc.c: bsp/esp32/wifi.zc kernel/include/rtos.h
+	@mkdir -p $(BUILD_DIR)
+	@echo "--- Transpiling Zen-C ESP-WROOM-32 Wi-Fi Shell (bsp/esp32/wifi.zc) to C ---"
+	$(ZC) transpile --freestanding bsp/esp32/wifi.zc -Ikernel/include -o $(BUILD_DIR)/esp32_wifi_zc.c
+
 # ----------------------------------------------------------------------
 # Target 3: STM32L476 Bare-Metal Binary Build (from app/main.zc + stm32l476.zc)
 # ----------------------------------------------------------------------
@@ -389,6 +425,49 @@ $(BUILD_DIR)/zen_rtos_esp32.elf: kernel/rtos.c \
 $(BUILD_DIR)/zen_rtos_esp32.bin: $(BUILD_DIR)/zen_rtos_esp32.elf
 	python3 scripts/esp32_load.py --image-only $< $@
 
+# ----------------------------------------------------------------------
+# Target 6b: ESP-WROOM-32 Wi-Fi + ZenNet Build (Flash Cache MMU XIP + Blobs)
+# ----------------------------------------------------------------------
+esp32-wifi: $(BUILD_DIR)/zen_rtos_esp32_wifi.bin $(BUILD_DIR)/zen_rtos_esp32_wifi.elf
+	@echo "--- ESP-WROOM-32 Wi-Fi (Flash Cache MMU XIP) ZenRTOS Build Complete ---"
+	@ls -lh $(BUILD_DIR)/zen_rtos_esp32_wifi.elf $(BUILD_DIR)/zen_rtos_esp32_wifi.bin
+
+$(BUILD_DIR)/zen_rtos_esp32_wifi.elf: kernel/rtos.c \
+                                      arch/xtensa/lx6/vectors.S \
+                                      arch/xtensa/lx6/context.S \
+                                      bsp/esp32/startup.S \
+                                      bsp/esp32/xip_boot.c \
+                                      bsp/esp32/flash_hal.c \
+                                      bsp/esp32/wifi_libc.c \
+                                      bsp/esp32/wifi_osi.c \
+                                      $(BUILD_DIR)/esp32_zc.c \
+                                      $(BUILD_DIR)/esp32_wifi_heap_zc.c \
+                                      $(BUILD_DIR)/esp32_wifi_zc.c \
+                                      $(BUILD_DIR)/esp32c6_wpa2_crypto_zc.c \
+                                      $(BUILD_DIR)/esp32c6_wifi_wpa2_zc.c \
+                                      $(BUILD_DIR)/zen_net_zc.c \
+                                      $(BUILD_DIR)/net_utils_zc.c \
+                                      $(BUILD_DIR)/zen_tcp_zc.c \
+                                      $(BUILD_DIR)/zen_net6_zc.c \
+                                      $(BUILD_DIR)/zen_mdns_zc.c \
+                                      $(BUILD_DIR)/zen_tls_crypto_zc.c \
+                                      $(BUILD_DIR)/zen_kv_zc.c \
+                                      $(BUILD_DIR)/zen_fs_zc.c \
+                                      $(BUILD_DIR)/zen_ota_zc.c \
+                                      app/main_zc.c \
+                                      bsp/esp32/link_wifi.ld
+	@if [ ! -x "$(XTENSA_CC)" ] && ! command -v "$(XTENSA_CC)" >/dev/null 2>&1; then \
+		./scripts/fetch_esp32_toolchain.sh; \
+	fi
+	@if [ ! -f "$(ESP32_WIFI_DIR)/lib/libnet80211.a" ] || [ ! -f "$(ESP32_WIFI_DIR)/include/phy_init_data.c" ]; then \
+		./scripts/fetch_esp32_wifi_blobs.sh; \
+	fi
+	@mkdir -p $(BUILD_DIR)
+	$(XTENSA_CC) $(CFLAGS_ESP32_WIFI) $(LDFLAGS_ESP32_WIFI) $(filter-out %.ld,$^) $(ESP32_WIFI_DIR)/include/phy_init_data.c $(ESP32_WIFI_LIBS) -lgcc -o $@
+
+$(BUILD_DIR)/zen_rtos_esp32_wifi.bin: $(BUILD_DIR)/zen_rtos_esp32_wifi.elf
+	python3 scripts/esp32_load.py --image-only $< $@
+
 flash: build
 	openocd -f interface/stlink.cfg -f target/stm32l4x.cfg \
 		-c "program $(BUILD_DIR)/zen_rtos.elf verify reset exit"
@@ -401,6 +480,9 @@ flash-esp32c6-wifi: esp32c6-wifi
 
 flash-esp32: esp32
 	python3 scripts/esp32_load.py /dev/ttyUSB0 $(BUILD_DIR)/zen_rtos_esp32.elf
+
+flash-esp32-wifi: esp32-wifi
+	python3 scripts/esp32_load.py /dev/ttyUSB0 $(BUILD_DIR)/zen_rtos_esp32_wifi.elf
 
 flash-rt1021: rt1021
 	@if [ "$(RT1021_BOOT)" = "ram" ]; then \

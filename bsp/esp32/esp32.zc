@@ -25,6 +25,8 @@ extern fn zen_fs_get_entry(idx: u32, out_name: char*, cap: usize, out_size: u32*
 
 extern fn zen_ota_verify_staged(out_size: u32*, out_sha256: u8*) -> bool;
 extern fn zen_ota_apply() -> i32;
+extern fn bsp_wifi_irq_dispatch(pending_mask: u32);
+extern fn bsp_wifi_shell_cmd(cmd: char*) -> bool;
 
 // 1. DPORT System & Interrupt Matrix Registers (Base 0x3FF00000)
 def DPORT_APPCPU_CTRL_A_ADDR: u32      = 0x3FF0002C; // Bit 0 = APPCPU_RESETTING
@@ -128,6 +130,15 @@ fn bsp_ack_ccount_timer() {
     }
 }
 
+// Exported for bsp/esp32/wifi_osi.c when switching CPU clock to 160 MHz PLL
+@used
+fn bsp_set_ccount_step(step: u32) {
+    if step > 0 {
+        g_ccount_step = step;
+        bsp_ack_ccount_timer();
+    }
+}
+
 // Exported for kernel/rtos.c (called from rtos_start())
 @used
 fn bsp_start_ccount_timer(cpu_freq_hz: u32, tick_freq_hz: u32) {
@@ -209,6 +220,7 @@ fn bsp_xtensa_irq_dispatch(pending_mask: u32) {
         // Clear RXFIFO_FULL (bit 0) and RXFIFO_TOUT (bit 8) interrupt flags
         mmio_write32(UART0_INT_CLR_ADDR, (1 << 0) | (1 << 8));
     }
+    bsp_wifi_irq_dispatch(pending_mask);
 }
 
 // Initialize UART0 (TX=GPIO1, RX=GPIO3, pre-muxed by ROM -> USB-UART /dev/ttyUSB0)
@@ -859,6 +871,8 @@ fn bsp_shell_exec(cmd: char*, sensor_q: rtos::rtos_queue_t*, latest_temp: u32,
         bsp_cmd_fs(cmd);
     } else if bsp_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
         bsp_cmd_ota(cmd);
+    } else if bsp_wifi_shell_cmd(cmd) {
+        return;
     } else if bsp_streq(cmd, "led on") || bsp_streq(cmd, "ledon") {
         *led_auto_blink = 0;
         bsp_set_led(true);

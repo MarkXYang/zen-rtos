@@ -28,7 +28,47 @@ ESP_SPI_ATTACH     = 0x0D
 
 ESP_CHECKSUM_MAGIC = 0xEF
 ESP32_FLASH_OFFSET = 0x1000
+ESP32_IROM_VADDR   = 0x400D0000
+ESP32_IROM_PADDR   = 0x020000
+ESP32_DROM_VADDR   = 0x3F400000
+ESP32_DROM_PADDR   = 0x0A0000
 BLOCK_SIZE         = 1024
+
+
+def split_ram_and_xip_segments(segments):
+    """Split PT_LOAD segments into ROM-bootable IRAM/DRAM segments and XIP IROM/DROM flash regions."""
+    ram_segs = []
+    xip_regions = []
+    for addr, data in segments:
+        if 0x400D0000 <= addr < 0x40400000:
+            xip_regions.append((ESP32_IROM_PADDR + (addr - ESP32_IROM_VADDR), addr, data))
+        elif 0x3F400000 <= addr < 0x3F800000:
+            xip_regions.append((ESP32_DROM_PADDR + (addr - ESP32_DROM_VADDR), addr, data))
+        else:
+            ram_segs.append((addr, data))
+    return ram_segs, xip_regions
+
+
+def flash_region(ser, flash_offset: int, payload: bytes, label: str):
+    """Erase and program a single raw region into ESP32 SPI Flash via ROM SLIP commands."""
+    num_blocks = (len(payload) + BLOCK_SIZE - 1) // BLOCK_SIZE
+    erase_size = ((len(payload) + 4095) // 4096) * 4096
+    print(f"Programming {label}: {len(payload)} bytes at 0x{flash_offset:06X} ({num_blocks} blocks)...")
+    begin_data = struct.pack("<IIII", erase_size, num_blocks, BLOCK_SIZE, flash_offset)
+    if not send_cmd(ser, ESP_FLASH_BEGIN, begin_data, timeout=15.0):
+        print(f"ERROR: ESP_FLASH_BEGIN failed for {label}")
+        sys.exit(1)
+    for seq in range(num_blocks):
+        chunk = payload[seq * BLOCK_SIZE:(seq + 1) * BLOCK_SIZE]
+        if len(chunk) < BLOCK_SIZE:
+            chunk += b"\xFF" * (BLOCK_SIZE - len(chunk))
+        chk = ESP_CHECKSUM_MAGIC
+        for b in chunk:
+            chk ^= b
+        pkt = struct.pack("<IIII", len(chunk), seq, 0, 0) + chunk
+        if not send_cmd(ser, ESP_FLASH_DATA, pkt, chk=chk, timeout=5.0):
+            print(f"ERROR: ESP_FLASH_DATA failed for {label} at block {seq}")
+            sys.exit(1)
 
 
 def parse_elf32_segments(elf_path: str):
@@ -182,11 +222,14 @@ def main():
     if len(sys.argv) >= 4 and sys.argv[1] == "--image-only":
         elf_path, out_path = sys.argv[2], sys.argv[3]
         entry, segs = parse_elf32_segments(elf_path)
-        img = build_esp32_flash_image(entry, segs)
+        ram_segs, xip_regions = split_ram_and_xip_segments(segs)
+        img = build_esp32_flash_image(entry, ram_segs)
         with open(out_path, "wb") as f:
             f.write(img)
-        seg_desc = ", ".join(f"0x{a:08X} ({len(d)}B)" for a, d in segs)
-        print(f"Generated ESP32 0xE9 image: {out_path} ({len(img)}B, entry=0x{entry:08X}, segs=[{seg_desc}])")
+        seg_desc = ", ".join(f"0x{a:08X} ({len(d)}B)" for a, d in ram_segs)
+        xip_desc = ", ".join(f"flash 0x{p:06X}->0x{v:08X} ({len(d)}B)" for p, v, d in xip_regions)
+        extra = f", xip=[{xip_desc}]" if xip_regions else ""
+        print(f"Generated ESP32 0xE9 image: {out_path} ({len(img)}B, entry=0x{entry:08X}, segs=[{seg_desc}]{extra})")
         return
 
     import serial  # Deferred so --image-only requires zero third-party packages
@@ -225,30 +268,17 @@ def main():
         print(f"Jumping to _start at 0x{entry:08X}...")
         send_cmd(ser, ESP_MEM_END, struct.pack("<II", 0, entry))
     else:
-        img = build_esp32_flash_image(entry, segs)
-        num_blocks = (len(img) + BLOCK_SIZE - 1) // BLOCK_SIZE
-        erase_size = ((len(img) + 4095) // 4096) * 4096
-        print(f"Attaching SPI Flash & programming {len(img)} bytes at 0x{ESP32_FLASH_OFFSET:04X}...")
+        ram_segs, xip_regions = split_ram_and_xip_segments(segs)
+        img = build_esp32_flash_image(entry, ram_segs)
+        print("Attaching SPI Flash...")
         if not send_cmd(ser, ESP_SPI_ATTACH, struct.pack("<II", 0, 0)):
             print("ERROR: ESP_SPI_ATTACH failed")
             sys.exit(1)
         # 4 MB SPI Flash parameters (64 KB blocks, 4 KB sectors, 256 B pages)
         send_cmd(ser, ESP_SPI_SET_PARAMS, struct.pack("<IIIIII", 0, 4 * 1024 * 1024, 65536, 4096, 256, 0xFFFF))
-        begin_data = struct.pack("<IIII", erase_size, num_blocks, BLOCK_SIZE, ESP32_FLASH_OFFSET)
-        if not send_cmd(ser, ESP_FLASH_BEGIN, begin_data, timeout=10.0):
-            print("ERROR: ESP_FLASH_BEGIN failed")
-            sys.exit(1)
-        for seq in range(num_blocks):
-            chunk = img[seq * BLOCK_SIZE:(seq + 1) * BLOCK_SIZE]
-            if len(chunk) < BLOCK_SIZE:
-                chunk += b"\xFF" * (BLOCK_SIZE - len(chunk))
-            chk = ESP_CHECKSUM_MAGIC
-            for b in chunk:
-                chk ^= b
-            pkt = struct.pack("<IIII", len(chunk), seq, 0, 0) + chunk
-            if not send_cmd(ser, ESP_FLASH_DATA, pkt, chk=chk, timeout=5.0):
-                print(f"ERROR: ESP_FLASH_DATA failed at block {seq}")
-                sys.exit(1)
+        flash_region(ser, ESP32_FLASH_OFFSET, img, "0xE9 Boot Image (IRAM+DRAM)")
+        for paddr, vaddr, data in xip_regions:
+            flash_region(ser, paddr, data, f"XIP 0x{vaddr:08X}")
         send_cmd(ser, ESP_FLASH_END, struct.pack("<I", 1))
         print("Flash programming complete! Hard-resetting ESP-WROOM-32...")
         hard_reset_to_flash(ser)
