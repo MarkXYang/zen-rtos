@@ -289,10 +289,18 @@ xtensa_restore_and_rfe:
 
 /* Synchronous Fault Handler (EXCCAUSE != 4) */
 xtensa_sync_fault:
-    mov     a6, a1              /* arg0 = fault_sp */
+    wsr     a1, excsave1        /* Preserve fault_sp across window reset */
+    movi    a0, 0
+    wsr     a0, windowbase
+    rsync
+    movi    a0, 1
+    wsr     a0, windowstart
+    rsync
+    rsr     a6, excsave1        /* arg0 = fault_sp */
     movi    a1, _isr_stack_top
     addi    a1, a1, -16
     call4   bsp_xtensa_fault_print
+    rsr     a6, excsave1
     call4   rtos_fault_capture
 8:
     j       8b

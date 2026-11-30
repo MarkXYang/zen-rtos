@@ -69,6 +69,9 @@ extern fn zen_mdns_get_tx_responses() -> u32;
 
 extern fn zen_ota_fetch(use_tls: bool, host: char*, port: u16, path: char*, expected_sha256: char*, timeout_ms: u32) -> i32;
 
+// Static 512-byte HTTP/HTTPS/WS response scratch buffer in DRAM (keeps Shell stack lean for TLS 1.3 X25519!)
+let g_http_resp_buf: u8[512];
+
 fn wifi_put_hex_byte(b: u8) {
     let hex: char* = "0123456789ABCDEF";
     bsp_uart_putc(hex[(b >> 4) & 0xF]);
@@ -305,11 +308,10 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
         } else {
             path[0] = '/'; path[1] = '\0';
         }
-        let resp: char[512];
-        let n: i32 = zen_http_get(&host[0], port, &path[0], &resp[0], 511, 5000);
+        let n: i32 = zen_http_get(&host[0], port, &path[0], (char*)&g_http_resp_buf[0], 511, 5000);
         if n > 0 {
-            resp[n] = '\0';
-            bsp_uart_puts(&resp[0]);
+            g_http_resp_buf[n] = (u8)0;
+            bsp_uart_puts((char*)&g_http_resp_buf[0]);
             bsp_uart_puts("\n");
         } else {
             bsp_uart_puts("[http] Request failed (err=");
@@ -341,11 +343,10 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
         } else {
             path[0] = '/'; path[1] = '\0';
         }
-        let resp: u8[512];
-        let n: i32 = zen_https_get(&host[0], port, &path[0], &resp[0], (u16)511, 8000);
+        let n: i32 = zen_https_get(&host[0], port, &path[0], &g_http_resp_buf[0], (u16)511, 8000);
         if n > 0 {
-            resp[n] = (u8)0;
-            bsp_uart_puts((char*)&resp[0]);
+            g_http_resp_buf[n] = (u8)0;
+            bsp_uart_puts((char*)&g_http_resp_buf[0]);
             bsp_uart_puts("\n");
         } else {
             bsp_uart_puts("[https] TLS 1.3 GET failed (err=");
@@ -473,12 +474,11 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
         }
         if bsp_starts_with(cmd, "ws recv") {
             let op: u8 = 0;
-            let buf: u8[256];
-            let n: i32 = zen_ws_recv(&op, &buf[0], (u16)255, 2000);
+            let n: i32 = zen_ws_recv(&op, &g_http_resp_buf[0], (u16)255, 2000);
             if n > 0 {
-                buf[n] = (u8)0;
+                g_http_resp_buf[n] = (u8)0;
                 bsp_uart_puts("[ws] RX: ");
-                bsp_uart_puts((char*)&buf[0]);
+                bsp_uart_puts((char*)&g_http_resp_buf[0]);
                 bsp_uart_puts("\n");
             } else {
                 bsp_uart_puts("[ws] No frame (rc="); bsp_put_i32(n); bsp_uart_puts(")\n");
