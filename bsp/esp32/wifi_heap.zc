@@ -4,8 +4,8 @@
 
 import "rtos.h" as rtos;
 
-def WIFI_HEAP_BASE_ADDR: usize  = 0x3FFE0000;
-def WIFI_HEAP_SIZE_BYTES: usize = 131072;     // 128 KB SRAM1
+def WIFI_HEAP_BASE_ADDR: usize  = 0x3FFE8000;
+def WIFI_HEAP_SIZE_BYTES: usize = 98304;      // 96 KB reclaimed SRAM1 (0x3FFE8000..0x3FFFFFFF)
 def HEAP_ALIGN: usize           = 16;
 def HEAP_MAGIC: u32             = 0x5A454E48; // "ZENH"
 

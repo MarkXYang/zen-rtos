@@ -59,6 +59,7 @@ extern void     phy_init_param_set(uint8_t param);
 extern void     phy_wakeup_init(void);
 extern void     phy_close_rf(void);
 extern void     phy_wifi_enable_set(uint8_t enable);
+extern void     coex_bt_high_prio(void);
 
 // ---------------------------------------------------------------------------
 // ESP32 Hardware Registers (DPORT, RTC_CNTL, APB_CTRL, EFUSE, UART0, WDEV_RND)
@@ -118,9 +119,21 @@ typedef struct {
 
 static osi_irq_entry_t s_irq_table[32];
 
+volatile uint32_t g_vhci_sw_pending = 0;
+volatile uint32_t g_bt_irq5_cnt     = 0;
+volatile uint32_t g_bt_irq8_cnt     = 0;
+
 void bsp_wifi_irq_dispatch(uint32_t pending_mask) {
     for (uint32_t irq = 0; irq < 32U; irq++) {
         if ((pending_mask & (1UL << irq)) != 0U && s_irq_table[irq].fn != NULL) {
+            if (irq == 7U) {
+                if (!g_vhci_sw_pending) continue;
+                g_vhci_sw_pending = 0U;
+            } else if (irq == 5U) {
+                g_bt_irq5_cnt++;
+            } else if (irq == 8U) {
+                g_bt_irq8_cnt++;
+            }
             s_irq_table[irq].fn(s_irq_table[irq].arg);
         }
     }
@@ -425,19 +438,27 @@ static void osi_clear_intr(uint32_t intr_source, uint32_t intr_num) {
     __asm__ volatile ("wsr %0, intclear\n\trsync" :: "r"(mask));
 }
 
-static void osi_set_isr(int32_t n, void *f, void *arg) {
+void bsp_xtensa_set_isr(int32_t n, void *f, void *arg) {
     uint32_t idx = (uint32_t)n & 31U;
     s_irq_table[idx].fn  = (osi_isr_fn_t)f;
     s_irq_table[idx].arg = arg;
 }
 
-static void osi_ints_on(uint32_t mask) {
+void bsp_xtensa_ints_on(uint32_t mask) {
     uint32_t flags = rtos_irq_save();
     uint32_t en;
     __asm__ volatile ("rsr %0, intenable" : "=r"(en));
     en |= mask;
     __asm__ volatile ("wsr %0, intenable\n\trsync" :: "r"(en));
     rtos_irq_restore(flags);
+}
+
+static void osi_set_isr(int32_t n, void *f, void *arg) {
+    bsp_xtensa_set_isr(n, f, arg);
+}
+
+static void osi_ints_on(uint32_t mask) {
+    bsp_xtensa_ints_on(mask);
 }
 
 static void osi_ints_off(uint32_t mask) {
@@ -573,7 +594,7 @@ static void osi_wifi_reset_mac(void) {
     DPORT_CORE_RST_EN_REG &= ~(1UL << 2);
 }
 
-static void osi_phy_enable(void) {
+static void osi_phy_common_enable(void) {
     if (!s_phy_enabled) {
         osi_wifi_clock_enable();
         if (!s_phy_calibrated) {
@@ -590,6 +611,11 @@ static void osi_phy_enable(void) {
         }
         s_phy_enabled = true;
     }
+    coex_bt_high_prio();
+}
+
+static void osi_phy_enable(void) {
+    osi_phy_common_enable();
     phy_wifi_enable_set(1);
 }
 
@@ -598,6 +624,26 @@ static void osi_phy_disable(void) {
     if (!s_phy_enabled) return;
     phy_close_rf();
     s_phy_enabled = false;
+}
+
+// Shared 160 MHz PLL + RF PHY + BT Clock + Coex pre-init hook for bsp/esp32/ble_osi.c
+static bool s_coex_pre_inited = false;
+static void bsp_esp32_coex_ensure_init(void);
+
+void bsp_esp32_bt_clock_enable(void) {
+    // 1. Enable 160 MHz PLL + Wi-Fi/BT common clocks + BT baseband/LC clocks
+    osi_wifi_clock_enable();
+    DPORT_WIFI_CLK_EN_REG |= (1UL << 11) | (1UL << 16) | (1UL << 17);
+    // 2. Pulse BTBB (bit 3), BTMAC (bit 4), and RW_BTMAC (bit 9) resets
+    uint32_t bt_rst = (1UL << 3) | (1UL << 4) | (1UL << 9);
+    DPORT_CORE_RST_EN_REG |= bt_rst;
+    DPORT_CORE_RST_EN_REG &= ~bt_rst;
+    bsp_esp32_coex_ensure_init();
+}
+
+void bsp_esp32_bt_phy_enable(void) {
+    // Calibrate/enable RF PHY + grant BT PTA high priority (must run AFTER btdm_controller_init!)
+    osi_phy_common_enable();
 }
 
 static void osi_noop(void) {}
@@ -984,11 +1030,17 @@ static const char *auth_mode_str(wifi_auth_mode_t m) {
     }
 }
 
+static void bsp_esp32_coex_ensure_init(void) {
+    if (s_coex_pre_inited) return;
+    s_coex_pre_inited = true;
+    (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
+    (void)coex_pre_init();
+}
+
 int32_t wifi_drv_init(void) {
     if (g_wifi_state != 0) return 0;
     osi_wifi_clock_enable();
-    (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
-    (void)coex_pre_init();
+    bsp_esp32_coex_ensure_init();
 
     wifi_init_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));

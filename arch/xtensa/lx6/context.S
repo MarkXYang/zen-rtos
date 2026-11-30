@@ -41,7 +41,7 @@ g_isr_nest_depth:
     .align 4
 _xt_spill_step5:
     entry   a1, 16
-    movi    a15, 0              /* Touch a15 to force WindowCheck on panes B+13, B+14, B+15! */
+    movi    a11, 0              /* At pane B+13: touch a11 to check panes B+14 & B+15 without wrapping into pane B! */
     retw
 
     .align 4
@@ -149,9 +149,14 @@ xtensa_user_exception:
     s32i    a0, a1, 92
 
     /* Save frame_sp in EXCSAVE1 and restore a1 = orig_sp before spilling windows.
-     * That way, if pane B-1 overflows during spill, it stores its a0..a3 at
-     * [orig_sp - 16 .. orig_sp - 4] (the reserved base save area at frame_sp[+112..+127])
-     * instead of corrupting the caller frame! */
+     * Check EXCCAUSE == 4 (Level1InterruptCause) FIRST so a synchronous fault
+     * (e.g. LoadProhibited) never double-faults inside _xt_spill_step1..5! */
+    l32i    a0, a1, 88
+    movi    a2, 4
+    bne     a0, a2, xtensa_sync_fault
+
+    /* Restore a2 before spilling windows so caller's window stays pristine */
+    l32i    a2, a1, 16
     wsr     a1, excsave1
     addi    a1, a1, 128
 
@@ -165,12 +170,6 @@ xtensa_user_exception:
 
     /* Restore a1 = frame_sp (orig_sp - 128) */
     rsr     a1, excsave1
-
-    /* Now all registers of the outgoing task are safely in memory.
-     * Check EXCCAUSE == 4 (Level1InterruptCause). */
-    l32i    a2, a1, 88
-    movi    a3, 4
-    bne     a2, a3, xtensa_sync_fault
 
     /* --- Outermost ISR stack switch & save outgoing current_tcb->sp --- */
     movi    a2, g_isr_nest_depth
@@ -203,8 +202,8 @@ xtensa_user_exception:
     call4   bsp_ack_ccount_timer
     call4   SysTick_Handler
 4:
-    /* 3. Check any remaining external/peripheral Level-1 IRQs (e.g. UART0 = bit 13) */
-    movi    a3, ~((1 << 6) | (1 << 7))
+    /* 3. Check any remaining external/peripheral/SW Level-1 IRQs (e.g. UART0=13, Wi-Fi, BT=5/7/8) */
+    movi    a3, ~(1 << 6)
     and     a6, a2, a3
     beqz    a6, 5f
     call4   bsp_xtensa_irq_dispatch

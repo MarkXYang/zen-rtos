@@ -69,6 +69,40 @@ extern fn zen_mdns_get_tx_responses() -> u32;
 
 extern fn zen_ota_fetch(use_tls: bool, host: char*, port: u16, path: char*, expected_sha256: char*, timeout_ms: u32) -> i32;
 
+// ZenBLE Controller & Pure Zen-C Host Stack (Phase 9)
+extern fn ble_drv_is_inited() -> bool;
+extern fn ble_drv_read_bd_addr(out_mac: u8*) -> i32;
+extern fn ble_drv_get_version() -> char*;
+extern fn ble_drv_evt_count() -> u32;
+extern fn ble_drv_acl_count() -> u32;
+extern fn ble_drv_irq5_count() -> u32;
+extern fn ble_drv_irq8_count() -> u32;
+extern fn zen_ble_init() -> i32;
+extern fn zen_ble_scan_start() -> i32;
+extern fn zen_ble_scan_stop() -> i32;
+extern fn zen_ble_scan_count() -> u32;
+extern fn zen_ble_scan_get_entry(idx: u32, out_addr: u8*, out_type: u8*,
+                                 out_rssi: i8*, out_name: char*, name_cap: usize) -> bool;
+extern fn zen_ble_adv_start(dev_name: char*) -> i32;
+extern fn zen_ble_adv_stop() -> i32;
+extern fn zen_ble_is_advertising() -> bool;
+extern fn zen_ble_get_adv_name() -> char*;
+extern fn zen_ble_is_connected() -> bool;
+extern fn zen_ble_get_conn_handle() -> u16;
+extern fn zen_ble_get_peer_addr(out_addr: u8*);
+extern fn zen_ble_disconnect() -> i32;
+extern fn zen_ble_nus_notify(data: u8*, len: u16) -> i32;
+extern fn zen_ble_gatt_get_mtu() -> u16;
+extern fn zen_ble_nus_is_subscribed() -> bool;
+extern fn zen_ble_nus_rx_count() -> u32;
+extern fn zen_ble_nus_tx_count() -> u32;
+extern fn zen_ble_is_encrypted() -> bool;
+extern fn zen_ble_set_require_enc(req: bool);
+extern fn zen_ble_get_require_enc() -> bool;
+extern fn zen_ble_bond_count() -> u32;
+extern fn zen_ble_bond_get_entry(idx: u32, out_addr: u8*, out_type: u8*, out_ediv: u16*) -> bool;
+extern fn zen_ble_bond_clear_all() -> i32;
+
 // Static 512-byte HTTP/HTTPS/WS response scratch buffer in DRAM (keeps Shell stack lean for TLS 1.3 X25519!)
 let g_http_resp_buf: u8[512];
 
@@ -600,5 +634,201 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
         return true;
     }
 
+    if bsp_starts_with(cmd, "ble") && (cmd[3] == '\0' || cmd[3] == ' ') {
+        return bsp_ble_shell_cmd(cmd);
+    }
+
     return false;
+}
+
+fn bsp_ble_shell_cmd(cmd: char*) -> bool {
+    if bsp_starts_with(cmd, "ble init") {
+        bsp_uart_puts("[ble] Initializing ESP32 BTDM 4.2 Controller & ZenBLE Host...\n");
+        let rc: i32 = zen_ble_init();
+        if rc == 0 {
+            let mac: u8[6];
+            bsp_uart_puts("[ble] Ready | Version: ");
+            bsp_uart_puts(ble_drv_get_version());
+            if ble_drv_read_bd_addr(&mac[0]) == 0 {
+                bsp_uart_puts(" | BD_ADDR=");
+                wifi_print_mac(&mac[0]);
+            }
+            bsp_uart_puts(" | Heap=");
+            bsp_uart_putdec(wifi_drv_free_heap());
+            bsp_uart_puts(" B\n");
+        } else {
+            bsp_uart_puts("[ble] Init failed (err=");
+            bsp_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble scan") {
+        let dur_ms: u32 = 3000;
+        let dur_s: char[12];
+        if bsp_copy_token(&cmd[8], &dur_s[0], 12) > 0 {
+            let v: u32 = wifi_parse_u32(&dur_s[0]);
+            if v >= 500 && v <= 15000 { dur_ms = v; }
+        }
+        let rc: i32 = zen_ble_scan_start();
+        if rc != 0 {
+            bsp_uart_puts("[ble] Scan start failed (err=");
+            bsp_put_i32(rc);
+            bsp_uart_puts(")\n");
+            return true;
+        }
+        bsp_uart_puts("[ble] Scanning for ");
+        bsp_uart_putdec(dur_ms);
+        bsp_uart_puts(" ms...\n");
+        rtos::rtos_delay(dur_ms);
+        let _stop: i32 = zen_ble_scan_stop();
+        let cnt: u32 = zen_ble_scan_count();
+        bsp_uart_puts("[ble] Found ");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts(" advertiser(s):\n");
+        let i: u32 = 0;
+        while i < cnt {
+            let addr: u8[6];
+            let atype: u8 = 0;
+            let rssi: i8 = 0;
+            let name: char[32];
+            if zen_ble_scan_get_entry(i, &addr[0], &atype, &rssi, &name[0], 32) {
+                bsp_uart_puts("  ");
+                wifi_print_mac(&addr[0]);
+                bsp_uart_puts(atype == (u8)0 ? " (pub) " : " (rnd) ");
+                bsp_put_i32((i32)rssi);
+                bsp_uart_puts(" dBm");
+                if name[0] != '\0' {
+                    bsp_uart_puts("  \"");
+                    bsp_uart_puts(&name[0]);
+                    bsp_uart_putc('"');
+                }
+                bsp_uart_puts("\n");
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble adv") {
+        let name: char[24];
+        if bsp_copy_token(&cmd[7], &name[0], 24) == 0 {
+            name[0] = 'Z'; name[1] = 'e'; name[2] = 'n'; name[3] = 'E';
+            name[4] = 'S'; name[5] = 'P'; name[6] = '3'; name[7] = '2'; name[8] = '\0';
+        }
+        let rc: i32 = zen_ble_adv_start(&name[0]);
+        if rc == 0 {
+            bsp_uart_puts("[ble] Advertising as \"");
+            bsp_uart_puts(&name[0]);
+            bsp_uart_puts("\" (GATT Server + Nordic UART Service)\n");
+        } else {
+            bsp_uart_puts("[ble] Adv start failed (err=");
+            bsp_put_i32(rc);
+            bsp_uart_puts(")\n");
+        }
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble stop") {
+        let _rc: i32 = zen_ble_adv_stop();
+        bsp_uart_puts("[ble] Advertising stopped.\n");
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble disconnect") {
+        let _rc: i32 = zen_ble_disconnect();
+        bsp_uart_puts("[ble] Disconnected.\n");
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble nus ") {
+        let msg: char* = &cmd[8];
+        let mlen: u16 = 0;
+        while msg[mlen] != '\0' && mlen < (u16)128 { mlen = mlen + (u16)1; }
+        let rc: i32 = zen_ble_nus_notify((u8*)msg, mlen);
+        if rc == 0 { bsp_uart_puts("[ble] NUS notified.\n"); }
+        else { bsp_uart_puts("[ble] NUS notify failed (err="); bsp_put_i32(rc); bsp_uart_puts(")\n"); }
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble bond clear") {
+        let _rc: i32 = zen_ble_bond_clear_all();
+        bsp_uart_puts("[ble] All SMP bonds cleared.\n");
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble bond") {
+        let cnt: u32 = zen_ble_bond_count();
+        bsp_uart_puts("[ble] Stored SMP Bonds: ");
+        bsp_uart_putdec(cnt);
+        bsp_uart_puts("\n");
+        let i: u32 = 0;
+        while i < cnt {
+            let addr: u8[6];
+            let atype: u8 = 0;
+            let ediv: u16 = 0;
+            if zen_ble_bond_get_entry(i, &addr[0], &atype, &ediv) {
+                bsp_uart_puts("  #");
+                bsp_uart_putdec(i);
+                bsp_uart_puts(": ");
+                wifi_print_mac(&addr[0]);
+                bsp_uart_puts(" EDIV=0x");
+                bsp_uart_puthex((u32)ediv);
+                bsp_uart_puts("\n");
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble sec on") {
+        zen_ble_set_require_enc(true);
+        bsp_uart_puts("[ble] GATT encryption enforcement: ON\n");
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble sec off") {
+        zen_ble_set_require_enc(false);
+        bsp_uart_puts("[ble] GATT encryption enforcement: OFF\n");
+        return true;
+    }
+    if bsp_starts_with(cmd, "ble status") || cmd[3] == '\0' {
+        bsp_uart_puts("[ble] Controller: ");
+        if !ble_drv_is_inited() {
+            bsp_uart_puts("UNINIT (run 'ble init')\n");
+            return true;
+        }
+        bsp_uart_puts("ACTIVE | Evts=");
+        bsp_uart_putdec(ble_drv_evt_count());
+        bsp_uart_puts(" ACL=");
+        bsp_uart_putdec(ble_drv_acl_count());
+        bsp_uart_puts(" IRQ5=");
+        bsp_uart_putdec(ble_drv_irq5_count());
+        bsp_uart_puts(" IRQ8=");
+        bsp_uart_putdec(ble_drv_irq8_count());
+        bsp_uart_puts("\n[ble] State     : ");
+        if zen_ble_is_connected() {
+            let peer: u8[6];
+            zen_ble_get_peer_addr(&peer[0]);
+            bsp_uart_puts("CONNECTED (handle=0x");
+            bsp_uart_puthex((u32)zen_ble_get_conn_handle());
+            bsp_uart_puts(", peer=");
+            wifi_print_mac(&peer[0]);
+            bsp_uart_puts(", MTU=");
+            bsp_uart_putdec((u32)zen_ble_gatt_get_mtu());
+            bsp_uart_puts(zen_ble_is_encrypted() ? ", ENC" : ", CLEAR");
+            bsp_uart_puts(")\n");
+        } else if zen_ble_is_advertising() {
+            bsp_uart_puts("ADVERTISING (\"");
+            bsp_uart_puts(zen_ble_get_adv_name());
+            bsp_uart_puts("\")\n");
+        } else {
+            bsp_uart_puts("IDLE\n");
+        }
+        bsp_uart_puts("[ble] NUS       : ");
+        bsp_uart_puts(zen_ble_nus_is_subscribed() ? "SUBSCRIBED" : "UNSUBSCRIBED");
+        bsp_uart_puts(" | RX=");
+        bsp_uart_putdec(zen_ble_nus_rx_count());
+        bsp_uart_puts(" TX=");
+        bsp_uart_putdec(zen_ble_nus_tx_count());
+        bsp_uart_puts(" | Bonds=");
+        bsp_uart_putdec(zen_ble_bond_count());
+        bsp_uart_puts(" | ReqEnc=");
+        bsp_uart_puts(zen_ble_get_require_enc() ? "ON\n" : "OFF\n");
+        return true;
+    }
+    bsp_uart_puts("Usage: ble [init | status | scan [ms] | adv [name] | stop | disconnect | nus <text> | bond [clear] | sec on|off]\n");
+    return true;
 }

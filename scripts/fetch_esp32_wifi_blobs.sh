@@ -12,6 +12,7 @@ echo "=== Fetching ESP32 Wi-Fi, PHY, Coex & RTC Static Libraries into ${DEST_DIR
 WIFI_COMMIT="75710820e86e573220002b3aab4f5e43ad10d4ec"
 COEX_COMMIT="7953ba459a01d5c08f038cad8eaabb4e37d2505d"
 PHY_COMMIT="1f551c5367daa87a29e0c4f724d6cf809a1841ad"
+BT_COMMIT="5c4a62c1d4577d1352d28708c790ba2b4f741842"
 IDF_TAG="v5.3.2"
 
 WIFI_BASE="https://raw.githubusercontent.com/espressif/esp32-wifi-lib/${WIFI_COMMIT}/esp32"
@@ -29,6 +30,10 @@ for lib in libphy.a librtc.a; do
     echo "  -> ${lib} (${PHY_COMMIT:0:8})"
     curl -fsSL "${PHY_BASE}/${lib}" -o "${DEST_DIR}/lib/${lib}"
 done
+
+BT_BASE="https://raw.githubusercontent.com/espressif/esp32-bt-lib/${BT_COMMIT}/esp32"
+echo "  -> libbtdm_app.a (${BT_COMMIT:0:8})"
+curl -fsSL "${BT_BASE}/libbtdm_app.a" -o "${DEST_DIR}/lib/libbtdm_app.a"
 
 echo "=== Fetching ESP32 Mask ROM Linker Scripts (${IDF_TAG}) ==="
 IDF_ROM_BASE="https://raw.githubusercontent.com/espressif/esp-idf/${IDF_TAG}/components/esp_rom/esp32/ld"

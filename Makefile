@@ -113,7 +113,7 @@ CFLAGS_ESP32_WIFI ?= -mlongcalls -mtext-section-literals -mabi=windowed \
                      -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
                      -Wno-incompatible-pointer-types \
                      -DRTOS_ARCH_XTENSA -DZC_FUNC= -DZC_GLOBAL= \
-                     -Ikernel/include -Ibsp/esp32 -Ibsp/esp32c6 -Inet/include -Istorage/include -Iota/include -I$(ESP32_WIFI_DIR)/include -Iarch/xtensa/lx6 \
+                     -Ikernel/include -Ibsp/esp32 -Ibsp/esp32c6 -Inet/include -Ible/include -Istorage/include -Iota/include -I$(ESP32_WIFI_DIR)/include -Iarch/xtensa/lx6 \
                      -fdata-sections -ffunction-sections
 
 LDFLAGS_ESP32_WIFI ?= -nostdlib \
@@ -130,6 +130,7 @@ ESP32_WIFI_LIBS := -Wl,--start-group \
                    $(ESP32_WIFI_DIR)/lib/libcoexist.a \
                    $(ESP32_WIFI_DIR)/lib/libphy.a \
                    $(ESP32_WIFI_DIR)/lib/librtc.a \
+                   $(ESP32_WIFI_DIR)/lib/libbtdm_app.a \
                    -Wl,--end-group
 
 BUILD_DIR     := build
@@ -440,6 +441,7 @@ $(BUILD_DIR)/zen_rtos_esp32_wifi.elf: kernel/rtos.c \
                                       bsp/esp32/flash_hal.c \
                                       bsp/esp32/wifi_libc.c \
                                       bsp/esp32/wifi_osi.c \
+                                      bsp/esp32/ble_osi.c \
                                       $(BUILD_DIR)/esp32_zc.c \
                                       $(BUILD_DIR)/esp32_wifi_heap_zc.c \
                                       $(BUILD_DIR)/esp32_wifi_zc.c \
@@ -455,6 +457,9 @@ $(BUILD_DIR)/zen_rtos_esp32_wifi.elf: kernel/rtos.c \
                                       $(BUILD_DIR)/zen_httpd_zc.c \
                                       $(BUILD_DIR)/zen_tls_crypto_zc.c \
                                       $(BUILD_DIR)/zen_tls_zc.c \
+                                      $(BUILD_DIR)/zen_ble_zc.c \
+                                      $(BUILD_DIR)/zen_ble_gatt_zc.c \
+                                      $(BUILD_DIR)/zen_ble_smp_zc.c \
                                       $(BUILD_DIR)/zen_kv_zc.c \
                                       $(BUILD_DIR)/zen_fs_zc.c \
                                       $(BUILD_DIR)/zen_ota_zc.c \
@@ -463,7 +468,7 @@ $(BUILD_DIR)/zen_rtos_esp32_wifi.elf: kernel/rtos.c \
 	@if [ ! -x "$(XTENSA_CC)" ] && ! command -v "$(XTENSA_CC)" >/dev/null 2>&1; then \
 		./scripts/fetch_esp32_toolchain.sh; \
 	fi
-	@if [ ! -f "$(ESP32_WIFI_DIR)/lib/libnet80211.a" ] || [ ! -f "$(ESP32_WIFI_DIR)/include/phy_init_data.c" ]; then \
+	@if [ ! -f "$(ESP32_WIFI_DIR)/lib/libnet80211.a" ] || [ ! -f "$(ESP32_WIFI_DIR)/lib/libbtdm_app.a" ] || [ ! -f "$(ESP32_WIFI_DIR)/include/phy_init_data.c" ]; then \
 		./scripts/fetch_esp32_wifi_blobs.sh; \
 	fi
 	@mkdir -p $(BUILD_DIR)

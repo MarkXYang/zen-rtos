@@ -224,7 +224,23 @@ ws close
 
 ---
 
-## 10. Quick Troubleshooting
+## 10. Bare-Metal BLE 4.2 (`ZenBLE` + `ZenSMP`) & Wi-Fi Coexistence
+
+```text
+ble init
+ble scan
+ble status
+ble adv ZenESP32
+```
+
+- `ble init` powers on the ESP32 BTDM 4.2 controller, verifies live VHCI HCI Reset + `Read_BD_ADDR`, and reports free SRAM1 heap.
+- `ble scan` runs a 3-second active GAP scan and lists nearby BLE advertisers (MAC, address type, RSSI, and parsed GAP name).
+- `ble adv ZenESP32` starts connectable BLE advertising with the built-in GATT Server + Nordic UART Service (NUS); connect with **nRF Connect** on a phone to test `ble nus <text>`, `ble bond`, and `ble sec on|off`.
+- **Wi-Fi + BLE Coexistence**: While BLE is advertising, run `wifi init`, `wifi scan`, and `mem` to confirm simultaneous 2.4 GHz operation across all 8 RTOS tasks (`Idle`, `SysTimer`, `Sensor`, `Shell`, `Telemetry`, `BlinkLED`, `btController`, `wifi`) with `Stack Canary Check: PASS`.
+
+---
+
+## 11. Quick Troubleshooting
 
 | Symptom | Cause / Fix |
 | :--- | :--- |

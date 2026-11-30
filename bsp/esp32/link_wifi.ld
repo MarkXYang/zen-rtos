@@ -14,13 +14,14 @@ ENTRY(zen_esp32_start)
 MEMORY
 {
     IRAM (rx)  : ORIGIN = 0x40080000, LENGTH = 128K
-    DRAM (rw)  : ORIGIN = 0x3FFB0000, LENGTH = 192K
-    IROM (rx)  : ORIGIN = 0x400D0000, LENGTH = 512K
+    /* 0x3FFB0000..0x3FFBFFFF (64 KB) reserved for ESP32 BTDM hardware EM + ROM .bss */
+    DRAM (rw)  : ORIGIN = 0x3FFC0000, LENGTH = 160K
+    IROM (rx)  : ORIGIN = 0x400D0000, LENGTH = 768K
     DROM (r)   : ORIGIN = 0x3F400000, LENGTH = 256K
 }
 
 _estack = ORIGIN(DRAM) + LENGTH(DRAM);
-_wifi_heap_start = 0x3FFE0000;
+_wifi_heap_start = 0x3FFE8000;
 _wifi_heap_end   = 0x40000000;
 
 SECTIONS
@@ -92,6 +93,7 @@ SECTIONS
     .dram0.bss (NOLOAD) : ALIGN(4)
     {
         _sbss = .;
+        _bss_start = .;
         *(.dram0.bss .dram0.bss.*)
         *(.bss .bss.*)
         *(.sbss .sbss.*)
