@@ -35,6 +35,7 @@ def DPORT_PRO_UART_INTR_MAP_ADDR: u32  = 0x3FF0018C; // Maps UART0_INTR_SOURCE -
 
 // 2. Watchdog & Reset Registers (Enabled by ESP32 ROM at reset!)
 def RTC_CNTL_OPTIONS0_ADDR: u32        = 0x3FF48000; // Bit 31 = SW_SYS_RST
+def RTC_CNTL_CLK_CONF_ADDR: u32        = 0x3FF48070; // Bits 28:27 = SOC_CLK_SEL (0 = XTAL)
 def RTC_CNTL_WDTCONFIG0_ADDR: u32      = 0x3FF4808C;
 def RTC_CNTL_WDTWPROTECT_ADDR: u32     = 0x3FF480A4;
 
@@ -101,6 +102,11 @@ fn bsp_get_cpu_freq_hz() -> u32 {
 // Exported for bsp/esp32/startup.S (called before main())
 @used
 fn bsp_early_init() {
+    // 0. Ensure CPU/APB clock is back on deterministic 40 MHz XTAL (SOC_CLK_SEL = 0),
+    //    since ESP32 SW_SYS_RST / OTA reboot preserves PLL clock selection across soft reset!
+    let clk_cfg: u32 = mmio_read32(RTC_CNTL_CLK_CONF_ADDR);
+    mmio_write32(RTC_CNTL_CLK_CONF_ADDR, clk_cfg & ~(3 << 27));
+
     // 1. Keep APP_CPU (Core 1) cleanly clock-gated and held in reset
     mmio_write32(DPORT_APPCPU_CTRL_B_ADDR, 0);
     mmio_write32(DPORT_APPCPU_CTRL_A_ADDR, 1);

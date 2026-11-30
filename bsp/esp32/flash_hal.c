@@ -166,6 +166,8 @@ IRAM_FN int32_t bsp_ota_commit_and_reboot(uint32_t image_size) {
         (void)ROM_SPIFLASH_WRITE(dst, s_ota_sector_buf, (int32_t)ZEN_FLASH_SECTOR_SZ);
     }
 
+    // Restore SOC_CLK_SEL = 0 (40 MHz XTAL) before SW reset so ROM & next image boot at 115200 baud
+    *(volatile uint32_t *)0x3FF48070UL &= ~(3UL << 27);
     ROM_SOFTWARE_RESET();
     while (1) { __asm__ volatile ("waiti 0"); }
     return 0;
