@@ -18,3 +18,4 @@ third_party/esp32c6_wifi/
 third_party/xtensa-esp-elf/
 third_party/xtensa-lx106-elf/
 third_party/esp32_wifi/
+third_party/esp8266_wifi/

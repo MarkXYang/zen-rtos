@@ -13,6 +13,11 @@ typedef void (*rom_cache_enable_fn)(uint32_t odd_even, uint32_t mb_count, uint32
 __attribute__((section(".iram0.text"), noinline, used))
 void bsp_init_xip_cache(void) {
     ROM_CACHE_READ_DISABLE();
-    // Map SPI Flash 0x000000..0x0FFFFF (1 MB) -> CPU 0x40200000..0x402FFFFF (32 KB I-Cache)
+#ifdef ESP8266_IRAM_48K
+    // Map SPI Flash 0x000000..0x0FFFFF (1 MB) -> CPU 0x40200000..0x402FFFFF (16 KB I-Cache, 48 KB IRAM)
+    ROM_CACHE_READ_ENABLE(0UL, 0UL, 0UL);
+#else
+    // Map SPI Flash 0x000000..0x0FFFFF (1 MB) -> CPU 0x40200000..0x402FFFFF (32 KB I-Cache, 32 KB IRAM)
     ROM_CACHE_READ_ENABLE(0UL, 0UL, 1UL);
+#endif
 }

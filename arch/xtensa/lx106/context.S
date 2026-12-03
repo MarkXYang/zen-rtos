@@ -22,6 +22,13 @@ g_isr_stack:
     .global _isr_stack_top
 _isr_stack_top:
 
+    .align 16
+    .global g_nmi_stack
+g_nmi_stack:
+    .space 1024
+    .global _nmi_stack_top
+_nmi_stack_top:
+
     .align 4
     .global g_isr_nest_depth
 g_isr_nest_depth:
@@ -114,11 +121,12 @@ xtensa_user_exception:
     rsr     a3, intenable
     and     a12, a12, a3
 
-    /* 1. Check Software Interrupt SW1 (bit 7): clear pending flag */
+    /* 1. Check Software Interrupt SW1 (bit 7): clear pending flag & run optional Wi-Fi MAC deferred post */
     bbci    a12, 7, 3f
     movi    a3, (1 << 7)
     wsr     a3, intclear
     rsync
+    call0   bsp_wifi_soft_irq
 3:
     /* 2. Check Core Timer0 (CCOMPARE0, bit 6): 1000 Hz RTOS Tick */
     bbci    a12, 6, 4f
@@ -219,4 +227,102 @@ bsp_xtensa_fault_print:
     .weak bsp_xtensa_irq_dispatch
     .type bsp_xtensa_irq_dispatch, @function
 bsp_xtensa_irq_dispatch:
+    ret
+
+/*
+ * Level-3 NMI Handler (ESP8266 WDEV Wi-Fi MAC FIQ -> wDev_ProcessFiq)
+ * Uses excsave3 (saved a0), excsave2 (saved a1), and dedicated g_nmi_stack
+ * so it can safely preempt both tasks and Level-1 ISRs without touching excsave1.
+ */
+    .align 4
+    .global xtensa_nmi_handler
+    .type xtensa_nmi_handler, @function
+xtensa_nmi_handler:
+    wsr     a1, excsave2
+    movi    a1, _nmi_stack_top
+    addi    a1, a1, -80
+    s32i    a2,  a1, 16
+    s32i    a3,  a1, 20
+    s32i    a4,  a1, 24
+    s32i    a5,  a1, 28
+    s32i    a6,  a1, 32
+    s32i    a7,  a1, 36
+    s32i    a8,  a1, 40
+    s32i    a9,  a1, 44
+    s32i    a10, a1, 48
+    s32i    a11, a1, 52
+    s32i    a12, a1, 56
+    s32i    a13, a1, 60
+    s32i    a14, a1, 64
+    s32i    a15, a1, 68
+    rsr     a0, excsave3
+    s32i    a0, a1, 8
+    rsr     a0, excsave2
+    s32i    a0, a1, 12
+    rsr     a0, epc3
+    s32i    a0, a1, 0
+    rsr     a0, eps3
+    s32i    a0, a1, 4
+    rsr     a0, sar
+    s32i    a0, a1, 72
+
+    call0   bsp_wifi_nmi_handler
+
+    l32i    a0, a1, 72
+    wsr     a0, sar
+    l32i    a0, a1, 0
+    wsr     a0, epc3
+    l32i    a0, a1, 4
+    wsr     a0, eps3
+
+    /* Re-open ESP8266 WDEV NMI latch (0x3FF00000 = 1) after wDev_ProcessFiq clears it */
+    movi    a2, 0x3FF00000
+    movi    a3, 1
+    s32i    a3, a2, 0
+    memw
+
+    l32i    a2,  a1, 16
+    l32i    a3,  a1, 20
+    l32i    a4,  a1, 24
+    l32i    a5,  a1, 28
+    l32i    a6,  a1, 32
+    l32i    a7,  a1, 36
+    l32i    a8,  a1, 40
+    l32i    a9,  a1, 44
+    l32i    a10, a1, 48
+    l32i    a11, a1, 52
+    l32i    a12, a1, 56
+    l32i    a13, a1, 60
+    l32i    a14, a1, 64
+    l32i    a15, a1, 68
+    l32i    a0,  a1, 8
+    l32i    a1,  a1, 12
+    rfi     3
+
+/* Weak default NMI handler (overridden in esp8266-wifi builds) */
+    .align 4
+    .weak bsp_wifi_nmi_handler
+    .type bsp_wifi_nmi_handler, @function
+bsp_wifi_nmi_handler:
+    ret
+
+/* Weak default Wi-Fi SW1 deferred handler (overridden in esp8266-wifi builds) */
+    .align 4
+    .weak bsp_wifi_soft_irq
+    .type bsp_wifi_soft_irq, @function
+bsp_wifi_soft_irq:
+    ret
+
+/* Weak default Wi-Fi IRQ & shell hooks (overridden in esp8266-wifi builds) */
+    .align 4
+    .weak bsp_wifi_irq_dispatch
+    .type bsp_wifi_irq_dispatch, @function
+bsp_wifi_irq_dispatch:
+    ret
+
+    .align 4
+    .weak bsp_wifi_shell_cmd
+    .type bsp_wifi_shell_cmd, @function
+bsp_wifi_shell_cmd:
+    movi    a2, 0
     ret

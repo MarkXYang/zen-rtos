@@ -22,11 +22,12 @@ _xtensa_vecbase:
 _DebugExceptionVector:
     rfi     2
 
-/* +0x20: NMIExceptionVector (Level 3) */
+/* +0x20: NMIExceptionVector (Level 3: ESP8266 WDEV Wi-Fi MAC FIQ) */
     .org    _xtensa_vecbase + 0x20
     .global _NMIExceptionVector
 _NMIExceptionVector:
-    rfi     3
+    wsr     a0, excsave3
+    j       xtensa_nmi_handler
 
 /* +0x30: KernelExceptionVector (PS.UM == 0) */
     .org    _xtensa_vecbase + 0x30

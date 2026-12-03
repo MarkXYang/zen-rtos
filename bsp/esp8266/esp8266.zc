@@ -25,6 +25,8 @@ extern fn zen_fs_get_entry(idx: u32, out_name: char*, cap: usize, out_size: u32*
 
 extern fn zen_ota_verify_staged(out_size: u32*, out_sha256: u8*) -> bool;
 extern fn zen_ota_apply() -> i32;
+extern fn bsp_wifi_irq_dispatch(pending_mask: u32);
+extern fn bsp_wifi_shell_cmd(cmd: char*) -> bool;
 
 // 1. System & Hardware Watchdog Registers
 def DPORT_CPU_FREQ_ADDR: u32           = 0x3FF00014; // Bit 0: 0 = 80 MHz, 1 = 160 MHz
@@ -80,30 +82,6 @@ fn mmio_read32(_addr: u32) -> u32 {
 @inline
 fn mmio_write32(_addr: u32, _val: u32) {
     raw { *(volatile uint32_t *)(uintptr_t)_addr = _val; }
-}
-
-// Freestanding libc memset/memcpy required by GCC -Os with -nostdlib
-@used
-fn memset(dst: void*, val: int, len: usize) -> void* {
-    let p: u8* = (u8*)dst;
-    let i: usize = 0;
-    while i < len {
-        p[i] = (u8)val;
-        i = i + 1;
-    }
-    return dst;
-}
-
-@used
-fn memcpy(dst: void*, src: void*, len: usize) -> void* {
-    let d: u8* = (u8*)dst;
-    let s: u8* = (u8*)src;
-    let i: usize = 0;
-    while i < len {
-        d[i] = s[i];
-        i = i + 1;
-    }
-    return dst;
 }
 
 // Exported for app/main.zc
@@ -250,6 +228,7 @@ fn bsp_xtensa_irq_dispatch(pending_mask: u32) {
         // Clear RXFIFO_FULL (bit 0) and RXFIFO_TOUT (bit 8) interrupt flags
         mmio_write32(UART0_INT_CLR_ADDR, (1 << 0) | (1 << 8));
     }
+    bsp_wifi_irq_dispatch(pending_mask);
 }
 
 // Initialize UART0 (TX=GPIO1, RX=GPIO3, pre-muxed by ROM -> USB-UART /dev/ttyUSB0)
@@ -902,6 +881,8 @@ fn bsp_shell_exec(raw_cmd: char*, sensor_q: rtos::rtos_queue_t*,
         bsp_cmd_kv(cmd);
     } else if bsp_starts_with(cmd, "fs") && (cmd[2] == '\0' || cmd[2] == ' ') {
         bsp_cmd_fs(cmd);
+    } else if bsp_wifi_shell_cmd(cmd) {
+        return;
     } else if bsp_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
         bsp_cmd_ota(cmd);
     } else if bsp_streq(cmd, "cpu") {

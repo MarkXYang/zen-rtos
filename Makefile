@@ -147,9 +147,34 @@ CFLAGS_ESP8266   ?= -mlongcalls -mtext-section-literals \
 
 LDFLAGS_ESP8266  ?= -nostdlib -Wl,-T,bsp/esp8266/link_xip.ld -Wl,--gc-sections
 
+# ESP8266 / ESP-01S Wi-Fi + ZenNet Build Flags (48 KB IRAM + 448 KB XIP IROM + Espressif v3.4 Blobs)
+ESP8266_WIFI_DIR := third_party/esp8266_wifi
+CFLAGS_ESP8266_WIFI ?= -mlongcalls -mtext-section-literals \
+                       -Os -Wall -Wextra -ffreestanding \
+                       -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+                       -Wno-incompatible-pointer-types \
+                       -DRTOS_ARCH_XTENSA_LX106 -DESP8266_IRAM_48K -DZC_FUNC= -DZC_GLOBAL= \
+                       -Ikernel/include -Ibsp/esp8266 -Ibsp/esp32c6 -Inet/include -Istorage/include -Iota/include -I$(ESP8266_WIFI_DIR)/include -Iarch/xtensa/lx106 \
+                       -fdata-sections -ffunction-sections
+
+LDFLAGS_ESP8266_WIFI ?= -nostdlib \
+                        -Wl,-T,bsp/esp8266/link_wifi.ld \
+                        -Wl,-T,$(ESP8266_WIFI_DIR)/ld/eagle.rom.addr.v6.ld \
+                        -Wl,--gc-sections
+
+ESP8266_WIFI_LIBS := -Wl,--start-group \
+                     $(ESP8266_WIFI_DIR)/lib/libnet80211.a \
+                     $(ESP8266_WIFI_DIR)/lib/libpp.a \
+                     $(ESP8266_WIFI_DIR)/lib/libcore.a \
+                     $(ESP8266_WIFI_DIR)/lib/libphy.a \
+                     $(ESP8266_WIFI_DIR)/lib/librtc.a \
+                     $(ESP8266_WIFI_DIR)/lib/libclk.a \
+                     $(ESP8266_WIFI_DIR)/lib/libhal.a \
+                     -Wl,--end-group
+
 BUILD_DIR     := build
 
-.PHONY: all build esp32c6 esp32c6-wifi esp32 esp32-wifi esp8266 rt1021 test zenc flash flash-esp32c6 flash-esp32c6-wifi flash-esp32 flash-esp32-wifi flash-esp8266 flash-rt1021 shell shell-esp32c6 shell-esp32 shell-esp8266 shell-rt1021 clean
+.PHONY: all build esp32c6 esp32c6-wifi esp32 esp32-wifi esp8266 esp8266-wifi rt1021 test zenc flash flash-esp32c6 flash-esp32c6-wifi flash-esp32 flash-esp32-wifi flash-esp8266 flash-esp8266-wifi flash-rt1021 shell shell-esp32c6 shell-esp32 shell-esp8266 shell-rt1021 clean
 
 all: build
 
@@ -312,6 +337,16 @@ $(BUILD_DIR)/esp8266_zc.c: bsp/esp8266/esp8266.zc kernel/include/rtos.h
 	@mkdir -p $(BUILD_DIR)
 	@echo "--- Transpiling Zen-C ESP8266 ESP-01S BSP (bsp/esp8266/esp8266.zc) to C ---"
 	$(ZC) transpile --freestanding bsp/esp8266/esp8266.zc -Ikernel/include -o $(BUILD_DIR)/esp8266_zc.c
+
+$(BUILD_DIR)/esp8266_wifi_heap_zc.c: bsp/esp8266/wifi_heap.zc kernel/include/rtos.h
+	@mkdir -p $(BUILD_DIR)
+	@echo "--- Transpiling Zen-C ESP8266 Wi-Fi Heap (bsp/esp8266/wifi_heap.zc) to C ---"
+	$(ZC) transpile --freestanding bsp/esp8266/wifi_heap.zc -Ikernel/include -o $(BUILD_DIR)/esp8266_wifi_heap_zc.c
+
+$(BUILD_DIR)/esp8266_wifi_zc.c: bsp/esp8266/wifi.zc kernel/include/rtos.h
+	@mkdir -p $(BUILD_DIR)
+	@echo "--- Transpiling Zen-C ESP8266 Wi-Fi Shell (bsp/esp8266/wifi.zc) to C ---"
+	$(ZC) transpile --freestanding bsp/esp8266/wifi.zc -Ikernel/include -o $(BUILD_DIR)/esp8266_wifi_zc.c
 
 # ----------------------------------------------------------------------
 # Target 3: STM32L476 Bare-Metal Binary Build (from app/main.zc + stm32l476.zc)
@@ -525,6 +560,44 @@ $(BUILD_DIR)/zen_rtos_esp8266.elf: kernel/rtos.c \
 $(BUILD_DIR)/zen_rtos_esp8266.bin: $(BUILD_DIR)/zen_rtos_esp8266.elf
 	python3 scripts/esp8266_load.py --image-only $< $@
 
+# ----------------------------------------------------------------------
+# Target 7b: ESP8266 / ESP-01S Wi-Fi 4 + ZenNet Build (48 KB IRAM + XIP IROM)
+# ----------------------------------------------------------------------
+esp8266-wifi: $(BUILD_DIR)/zen_rtos_esp8266_wifi.bin $(BUILD_DIR)/zen_rtos_esp8266_wifi.elf
+	@echo "--- ESP8266 ESP-01S Wi-Fi 4 (Flash Cache XIP) ZenRTOS Build Complete ---"
+	@ls -lh $(BUILD_DIR)/zen_rtos_esp8266_wifi.elf $(BUILD_DIR)/zen_rtos_esp8266_wifi.bin
+
+$(BUILD_DIR)/zen_rtos_esp8266_wifi.elf: kernel/rtos.c \
+                                        arch/xtensa/lx106/vectors.S \
+                                        arch/xtensa/lx106/context.S \
+                                        bsp/esp8266/startup.S \
+                                        bsp/esp8266/xip_boot.c \
+                                        bsp/esp8266/flash_hal.c \
+                                        bsp/esp8266/wifi_libc.c \
+                                        bsp/esp8266/wifi_osi.c \
+                                        $(BUILD_DIR)/esp8266_zc.c \
+                                        $(BUILD_DIR)/esp8266_wifi_heap_zc.c \
+                                        $(BUILD_DIR)/esp8266_wifi_zc.c \
+                                        $(BUILD_DIR)/zen_net_zc.c \
+                                        $(BUILD_DIR)/net_utils_zc.c \
+                                        $(BUILD_DIR)/zen_kv_zc.c \
+                                        $(BUILD_DIR)/zen_fs_zc.c \
+                                        $(BUILD_DIR)/zen_ota_zc.c \
+                                        $(BUILD_DIR)/zen_tls_crypto_zc.c \
+                                        app/main_zc.c \
+                                        bsp/esp8266/link_wifi.ld
+	@if [ ! -x "$(XTENSA_LX106_CC)" ] && ! command -v "$(XTENSA_LX106_CC)" >/dev/null 2>&1; then \
+		./scripts/fetch_esp8266_toolchain.sh; \
+	fi
+	@if [ ! -f "$(ESP8266_WIFI_DIR)/lib/libnet80211.a" ]; then \
+		./scripts/fetch_esp8266_wifi_blobs.sh; \
+	fi
+	@mkdir -p $(BUILD_DIR)
+	$(XTENSA_LX106_CC) $(CFLAGS_ESP8266_WIFI) $(LDFLAGS_ESP8266_WIFI) $(filter-out %.ld,$^) $(ESP8266_WIFI_LIBS) -lgcc -o $@
+
+$(BUILD_DIR)/zen_rtos_esp8266_wifi.bin: $(BUILD_DIR)/zen_rtos_esp8266_wifi.elf
+	python3 scripts/esp8266_load.py --image-only $< $@
+
 flash: build
 	openocd -f interface/stlink.cfg -f target/stm32l4x.cfg \
 		-c "program $(BUILD_DIR)/zen_rtos.elf verify reset exit"
@@ -545,6 +618,9 @@ ESP8266_PORT     ?= /dev/ttyUSB0
 
 flash-esp8266: esp8266
 	python3 scripts/esp8266_load.py $(ESP8266_PORT) $(BUILD_DIR)/zen_rtos_esp8266.elf
+
+flash-esp8266-wifi: esp8266-wifi
+	python3 scripts/esp8266_load.py $(ESP8266_PORT) $(BUILD_DIR)/zen_rtos_esp8266_wifi.elf
 
 flash-rt1021: rt1021
 	@if [ "$(RT1021_BOOT)" = "ram" ]; then \

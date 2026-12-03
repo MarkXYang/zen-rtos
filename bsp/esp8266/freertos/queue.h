@@ -1,0 +1,4 @@
+#ifndef ZENRTOS_ESP8266_FREERTOS_QUEUE_SHIM_H
+#define ZENRTOS_ESP8266_FREERTOS_QUEUE_SHIM_H
+#include "freertos/FreeRTOS.h"
+#endif

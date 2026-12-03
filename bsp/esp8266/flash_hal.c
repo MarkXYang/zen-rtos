@@ -103,13 +103,33 @@ IRAM_FN static void flash_ensure_config_iram(void) {
     }
 }
 
+#ifdef ESP8266_IRAM_48K
+#define ESP8266_CACHE_SIZE_FLAG 0UL
+#else
+#define ESP8266_CACHE_SIZE_FLAG 1UL
+#endif
+
+// Weak freestanding memset/memcpy (overridden by wifi_libc.c in esp8266-wifi builds)
+__attribute__((weak)) void *memset(void *dst, int val, size_t len) {
+    uint8_t *p = (uint8_t *)dst;
+    for (size_t i = 0; i < len; i++) p[i] = (uint8_t)val;
+    return dst;
+}
+
+__attribute__((weak)) void *memcpy(void *dst, const void *src, size_t len) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < len; i++) d[i] = s[i];
+    return dst;
+}
+
 IRAM_FN static int32_t flash_erase_sector_iram(uint32_t sector_num) {
     uint32_t ps = flash_irq_disable();
     bool cache_was_on = (DPORT_SPI_CACHE_CTRL_REG & DPORT_SPI_CACHE_ENABLE_BIT) != 0;
     if (cache_was_on) ROM_CACHE_READ_DISABLE();
     flash_ensure_config_iram();
     int rc = ROM_SPIFLASH_ERASE_SECTOR(sector_num);
-    if (cache_was_on) ROM_CACHE_READ_ENABLE(0UL, 0UL, 1UL);
+    if (cache_was_on) ROM_CACHE_READ_ENABLE(0UL, 0UL, ESP8266_CACHE_SIZE_FLAG);
     flash_irq_restore(ps);
     return (rc == 0) ? 0 : -13;
 }
@@ -120,7 +140,7 @@ IRAM_FN static int32_t flash_write_chunk_iram(uint32_t addr, const uint32_t *ram
     if (cache_was_on) ROM_CACHE_READ_DISABLE();
     flash_ensure_config_iram();
     int rc = ROM_SPIFLASH_WRITE(addr, ram_src, (int32_t)len);
-    if (cache_was_on) ROM_CACHE_READ_ENABLE(0UL, 0UL, 1UL);
+    if (cache_was_on) ROM_CACHE_READ_ENABLE(0UL, 0UL, ESP8266_CACHE_SIZE_FLAG);
     flash_irq_restore(ps);
     return (rc == 0) ? 0 : -14;
 }
@@ -131,7 +151,7 @@ IRAM_FN static int32_t flash_read_chunk_iram(uint32_t addr, uint32_t *ram_dst, u
     if (cache_was_on) ROM_CACHE_READ_DISABLE();
     flash_ensure_config_iram();
     int rc = ROM_SPIFLASH_READ(addr, ram_dst, (int32_t)len);
-    if (cache_was_on) ROM_CACHE_READ_ENABLE(0UL, 0UL, 1UL);
+    if (cache_was_on) ROM_CACHE_READ_ENABLE(0UL, 0UL, ESP8266_CACHE_SIZE_FLAG);
     flash_irq_restore(ps);
     return (rc == 0) ? 0 : -15;
 }

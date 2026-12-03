@@ -1,0 +1,779 @@
+// ZenRTOS ESP8266 / ESP-01S (Xtensa LX106 Call0) Wi-Fi OSI Adapter,
+// Peripheral/NMI IRQ Router, PHY Calibration & ZenNet L2 Bridge (Phase 4)
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdarg.h>
+#include "rtos.h"
+#include "sdkconfig.h"
+#include "esp_wifi_osi.h"
+#include "esp_wifi.h"
+#include "esp_private/wifi.h"
+#include "esp_private/phy_init_data.h"
+#include "esp_aio.h"
+#include "phy.h"
+#include "wifi_wpa2.h"
+#include "zen_net.h"
+
+extern void     bsp_uart_puts(const char *s);
+extern int      snprintf(char *buf, size_t cap, const char *fmt, ...);
+extern void    *wifi_heap_malloc(size_t size);
+extern void    *wifi_heap_calloc(size_t nmemb, size_t size);
+extern void    *wifi_heap_realloc(void *ptr, size_t size);
+extern void     wifi_heap_free(void *ptr);
+extern uint32_t wifi_heap_free_bytes(void);
+extern void    *memcpy(void *dst, const void *src, size_t n);
+extern void    *memset(void *dst, int c, size_t n);
+extern size_t   strlen(const char *s);
+extern char    *strncpy(char *dst, const char *src, size_t n);
+extern volatile tcb_t *current_tcb;
+extern volatile uint32_t g_isr_nest_depth;
+
+// ESP8266 Mask ROM helpers (linked via eagle.rom.addr.v6.ld)
+extern void     ets_delay_us(uint32_t us);
+extern uint32_t esp_random(void);
+
+// ESP8266 Wi-Fi / PHY blob symbols
+extern int      ieee80211_output_pbuf(esp_aio_t *aio);
+extern esp_err_t esp_wifi_internal_reg_rxcb(wifi_interface_t ifx,
+                                            esp_err_t (*fn)(void *buffer, uint16_t len, void *eb));
+extern void     esp_wifi_internal_free_rx_buffer(void *buffer);
+extern esp_err_t esp_wifi_register_wpa_cb_internal(void *cb);
+static uint32_t s_wpa_funcs[32];
+static int wpa_dummy_cb(void) { return 0; }
+
+esp_event_base_t const WIFI_EVENT = "WIFI_EVENT";
+const size_t _g_esp_wifi_ppt_task_stk_size = CONFIG_WIFI_PPT_TASKSTACK_SIZE;
+const bool   _g_esp_wifi_connect_open_router_when_pwd_is_set = true;
+uint32_t     g_esp_ticks_per_us = 80U;
+
+// ROM & PHY symbols
+extern void  ets_update_cpu_frequency(uint32_t mhz);
+extern int   rtc_init(void);
+extern void  rtc_init_clk(uint8_t *init_data);
+extern void  phy_afterwake_set_rfoption(uint8_t option);
+extern void  phy_set_powerup_option(uint8_t option);
+extern int   register_chipv6_phy(uint8_t *init_data);
+extern void  phy_disable_agc(void);
+extern void  get_data_from_rtc(uint8_t *cal_data);
+extern uint32_t *phy_rx_gain_dc_table;
+
+static uint32_t s_rx_gain_dc_table[125];
+static uint32_t s_crit_flags = 0;
+static uint32_t s_crit_depth = 0;
+
+__attribute__((section(".iram0.text")))
+void vPortEnterCritical(void) {
+    uint32_t f = rtos_irq_save();
+    if (s_crit_depth == 0) s_crit_flags = f;
+    s_crit_depth++;
+}
+
+__attribute__((section(".iram0.text")))
+void vPortExitCritical(void) {
+    if (s_crit_depth > 0) {
+        s_crit_depth--;
+        if (s_crit_depth == 0) rtos_irq_restore(s_crit_flags);
+    }
+}
+
+__attribute__((section(".iram0.text")))
+void vPortETSIntrLock(void) { vPortEnterCritical(); }
+
+__attribute__((section(".iram0.text")))
+void vPortETSIntrUnlock(void) { vPortExitCritical(); }
+
+extern int   MacIsrSigPostDefHdl(void);
+static volatile uint32_t g_wifi_soft_pending = 0;
+
+__attribute__((section(".iram0.text")))
+void PendSV(int req) {
+    if (req == 2) {
+        g_wifi_soft_pending = 1;
+    }
+    uint32_t sw = (1UL << 7);
+    __asm__ volatile ("wsr %0, intset\n\trsync" :: "r"(sw) : "memory");
+}
+
+__attribute__((section(".iram0.text")))
+void bsp_wifi_soft_irq(void) {
+    if (g_wifi_soft_pending) {
+        g_wifi_soft_pending = 0;
+        if (MacIsrSigPostDefHdl()) {
+            rtos_schedule();
+        }
+    }
+}
+
+void os_update_cpu_frequency(uint32_t mhz) {
+    g_esp_ticks_per_us = mhz ? mhz : 80U;
+    ets_update_cpu_frequency(g_esp_ticks_per_us);
+}
+
+int64_t esp_timer_get_time(void) {
+    return (int64_t)rtos_get_tick() * 1000LL;
+}
+
+uint32_t esp_log_early_timestamp(void) { return rtos_get_tick(); }
+void esp_log_write(int level, const char *tag, const char *fmt, ...) { (void)level; (void)tag; (void)fmt; }
+void esp_sleep_lock(void) {}
+void esp_sleep_unlock(void) {}
+void pp_soft_wdt_stop(void) {}
+void pp_soft_wdt_restart(void) {}
+size_t esp_wifi_scan_get_ap_num_max(void) { return CONFIG_SCAN_AP_MAX; }
+__attribute__((section(".iram0.text"))) bool esp_wifi_try_rate_from_high(void) { return false; }
+
+// Minimal NVS stubs (nvs_enable = 0 in Wi-Fi init config)
+esp_err_t nvs_open(const char *ns, int mode, uint32_t *h) { (void)ns; (void)mode; if (h) *h = 1; return ESP_ERR_NOT_FOUND; }
+void      nvs_close(uint32_t h) { (void)h; }
+esp_err_t nvs_commit(uint32_t h) { (void)h; return ESP_OK; }
+esp_err_t nvs_get_u8(uint32_t h, const char *k, uint8_t *v) { (void)h; (void)k; (void)v; return ESP_ERR_NOT_FOUND; }
+esp_err_t nvs_get_i8(uint32_t h, const char *k, int8_t *v) { (void)h; (void)k; (void)v; return ESP_ERR_NOT_FOUND; }
+esp_err_t nvs_get_u16(uint32_t h, const char *k, uint16_t *v) { (void)h; (void)k; (void)v; return ESP_ERR_NOT_FOUND; }
+esp_err_t nvs_get_blob(uint32_t h, const char *k, void *v, size_t *l) { (void)h; (void)k; (void)v; (void)l; return ESP_ERR_NOT_FOUND; }
+esp_err_t nvs_set_u8(uint32_t h, const char *k, uint8_t v) { (void)h; (void)k; (void)v; return ESP_OK; }
+esp_err_t nvs_set_i8(uint32_t h, const char *k, int8_t v) { (void)h; (void)k; (void)v; return ESP_OK; }
+esp_err_t nvs_set_u16(uint32_t h, const char *k, uint16_t v) { (void)h; (void)k; (void)v; return ESP_OK; }
+esp_err_t nvs_set_blob(uint32_t h, const char *k, const void *v, size_t l) { (void)h; (void)k; (void)v; (void)l; return ESP_OK; }
+
+// Software PMF/crypto stubs (hardware AES-CCMP handles normal WPA2 data frames)
+int hexstr2bin(const char *hex, uint8_t *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        uint8_t v = 0;
+        for (int n = 0; n < 2; n++) {
+            char c = hex[i * 2 + n];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= (uint8_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (uint8_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= (uint8_t)(c - 'A' + 10);
+            else return -1;
+        }
+        buf[i] = v;
+    }
+    return 0;
+}
+int omac1_aes_128(const uint8_t *k, const uint8_t *d, size_t l, uint8_t *mac) { (void)k; (void)d; (void)l; if (mac) memset(mac, 0, 16); return 0; }
+uint8_t *ccmp_decrypt(const uint8_t *tk, const void *hdr, const uint8_t *d, size_t dl, size_t *outl) { (void)tk; (void)hdr; (void)d; (void)dl; if (outl) *outl = 0; return NULL; }
+uint8_t *ccmp_encrypt(const uint8_t *tk, uint8_t *f, size_t l, size_t hl, uint8_t *qos, uint8_t *pn, int kid, size_t *el) { (void)tk; (void)f; (void)l; (void)hl; (void)qos; (void)pn; (void)kid; if (el) *el = 0; return NULL; }
+
+// Weak IPv6 / mDNS / TCP stubs so ESP8266-WiFi keeps DRAM lean (~40 KB free Wi-Fi heap)
+__attribute__((weak)) void zen_net6_init(const uint8_t mac[6]) { (void)mac; }
+__attribute__((weak)) void zen_net6_set_link(bool up) { (void)up; }
+__attribute__((weak)) void zen_net6_rx_frame(const uint8_t *f, uint16_t l) { (void)f; (void)l; }
+__attribute__((weak)) void zen_net6_tick(uint32_t ms) { (void)ms; }
+__attribute__((weak)) void zen_mdns_init(void) {}
+__attribute__((weak)) void zen_mdns_announce(void) {}
+__attribute__((weak)) bool zen_mdns_is_local_name(const char *n) { (void)n; return false; }
+__attribute__((weak)) bool zen_mdns_resolve(const char *n, uint32_t *ip, uint32_t ms) { (void)n; (void)ip; (void)ms; return false; }
+__attribute__((weak)) void zen_mdns_rx(const uint8_t *p, uint16_t l, uint32_t src_ip) { (void)p; (void)l; (void)src_ip; }
+__attribute__((weak)) void zen_tcp_init(void) {}
+__attribute__((weak)) void zen_tcp_rx_ip4(uint32_t src_ip, const uint8_t *seg, uint16_t len) { (void)src_ip; (void)seg; (void)len; }
+__attribute__((weak)) void zen_tcp_tick(uint32_t now_ms) { (void)now_ms; }
+
+void esp_phy_load_cal_and_init(phy_rf_module_t module) {
+    (void)module;
+    esp_phy_calibration_data_t *cal_data = (esp_phy_calibration_data_t *)wifi_heap_calloc(1, sizeof(esp_phy_calibration_data_t));
+    uint8_t *local_init = (uint8_t *)wifi_heap_calloc(1, 256);
+    if (!cal_data || !local_init) {
+        if (cal_data) wifi_heap_free(cal_data);
+        if (local_init) wifi_heap_free(local_init);
+        return;
+    }
+    // Wait for UART0 TX FIFO to drain before rtc_init_clk touches PLL
+    while (((*(volatile uint32_t *)0x6000001CUL >> 16) & 0xFFU) != 0U) {}
+    memcpy(local_init, phy_init_data.params, 128);
+    (void)rtc_init();
+    rtc_init_clk(local_init);
+    memcpy(local_init, phy_init_data.params, 128);
+    phy_rx_gain_dc_table = cal_data->rx_gain_dc_table;
+    phy_afterwake_set_rfoption(1);
+    phy_set_powerup_option(3);
+    int phy_rc = register_chipv6_phy(local_init);
+    phy_disable_agc();
+    get_data_from_rtc((uint8_t *)cal_data);
+    memcpy(s_rx_gain_dc_table, cal_data->rx_gain_dc_table, sizeof(s_rx_gain_dc_table));
+    phy_rx_gain_dc_table = s_rx_gain_dc_table;
+    wifi_heap_free(local_init);
+    wifi_heap_free(cal_data);
+    // Re-lock UART0 divider for 80 MHz APB -> 115200 baud
+    *(volatile uint32_t *)0x60000014UL = (80000000UL + 57600UL) / 115200UL;
+}
+
+#define EP_OFFSET           36
+#define WDEV_RND_REG        (*(volatile uint32_t *)0x3FF20E44UL)
+#define EFUSE_DATA0_REG     (*(volatile uint32_t *)0x3FF00050UL)
+#define EFUSE_DATA1_REG     (*(volatile uint32_t *)0x3FF00054UL)
+#define EFUSE_DATA2_REG     (*(volatile uint32_t *)0x3FF00058UL)
+#define EFUSE_DATA3_REG     (*(volatile uint32_t *)0x3FF0005CUL)
+
+// ---------------------------------------------------------------------------
+// Hardware Random Number Generator & Factory MAC Address
+// ---------------------------------------------------------------------------
+uint32_t esp_random(void) {
+    return WDEV_RND_REG;
+}
+
+uint32_t os_random(void) {
+    return WDEV_RND_REG;
+}
+
+int os_get_random(unsigned char *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = (unsigned char)(WDEV_RND_REG & 0xFFU);
+    }
+    return 0;
+}
+
+static uint8_t s_sta_mac[6];
+static bool    s_mac_ready = false;
+
+static void esp8266_read_factory_mac(uint8_t mac[6]) {
+    if (!s_mac_ready) {
+        uint32_t d0 = EFUSE_DATA0_REG;
+        uint32_t d1 = EFUSE_DATA1_REG;
+        uint32_t d3 = EFUSE_DATA3_REG;
+        uint32_t oui = (d1 >> 16) & 0xFFFFU;
+        if (oui == 0) {
+            s_sta_mac[0] = 0x18;
+            s_sta_mac[1] = 0xFE;
+            s_sta_mac[2] = 0x34;
+        } else {
+            s_sta_mac[0] = (uint8_t)((d3 >> 16) & 0xFFU);
+            s_sta_mac[1] = (uint8_t)((d3 >> 8) & 0xFFU);
+            s_sta_mac[2] = (uint8_t)(d3 & 0xFFU);
+            if ((s_sta_mac[0] | s_sta_mac[1] | s_sta_mac[2]) == 0) {
+                s_sta_mac[0] = 0xAC;
+                s_sta_mac[1] = 0xD0;
+                s_sta_mac[2] = 0x74;
+            }
+        }
+        s_sta_mac[3] = (uint8_t)((d1 >> 8) & 0xFFU);
+        s_sta_mac[4] = (uint8_t)(d1 & 0xFFU);
+        s_sta_mac[5] = (uint8_t)((d0 >> 24) & 0xFFU);
+        s_sta_mac[0] &= (uint8_t)~0x01U; // Ensure unicast
+        s_mac_ready = true;
+    }
+    memcpy(mac, s_sta_mac, 6);
+}
+
+esp_err_t esp_efuse_mac_get_default(uint8_t *mac) {
+    if (!mac) return ESP_ERR_INVALID_ARG;
+    esp8266_read_factory_mac(mac);
+    return ESP_OK;
+}
+
+esp_err_t esp_read_mac(uint8_t *mac, int type) {
+    if (!mac) return ESP_ERR_INVALID_ARG;
+    esp8266_read_factory_mac(mac);
+    if (type == 1) { // SoftAP
+        mac[0] |= 0x02U;
+    }
+    return ESP_OK;
+}
+
+extern esp_err_t mac_init(void);
+
+__attribute__((section(".iram0.text"), noinline))
+void Cache_Read_Enable_New(void) {
+    ((void (*)(uint32_t, uint32_t, uint32_t))0x40004678UL)(0UL, 0UL, 0UL);
+}
+
+// ---------------------------------------------------------------------------
+// Xtensa LX106 Level-1 Peripheral Interrupt Router (IRQs 0..14)
+// ---------------------------------------------------------------------------
+typedef void (*osi_isr_fn_t)(void *arg);
+
+typedef struct {
+    osi_isr_fn_t fn;
+    void        *arg;
+} osi_irq_entry_t;
+
+static osi_irq_entry_t s_irq_table[16];
+
+extern void     wDev_ProcessFiq(void);
+static volatile uint32_t g_nmi_count = 0;
+
+__attribute__((section(".iram0.text")))
+void bsp_wifi_nmi_handler(void) {
+    g_nmi_count++;
+    wDev_ProcessFiq();
+}
+
+__attribute__((section(".iram0.text")))
+void bsp_wifi_irq_dispatch(uint32_t pending_mask) {
+    // Acknowledge Xtensa LX106 edge-triggered external IRQs (bits 8..13, e.g. FRC2 = IRQ 10)
+    uint32_t edge_mask = pending_mask & 0x00003F00UL;
+    if (edge_mask != 0UL) {
+        __asm__ volatile ("wsr %0, intclear\n\trsync" :: "r"(edge_mask) : "memory");
+    }
+    for (uint32_t i = 0; i < 15; i++) {
+        if ((pending_mask & (1UL << i)) && s_irq_table[i].fn) {
+            s_irq_table[i].fn(s_irq_table[i].arg);
+        }
+    }
+}
+
+void _xt_isr_attach(uint8_t i, osi_isr_fn_t func, void *arg) {
+    if (i < 16) {
+        uint32_t flags = rtos_irq_save();
+        s_irq_table[i].fn  = func;
+        s_irq_table[i].arg = arg;
+        rtos_irq_restore(flags);
+    }
+}
+
+void xt_set_interrupt_handler(int n, osi_isr_fn_t f, void *arg) {
+    _xt_isr_attach((uint8_t)n, f, arg);
+}
+
+void _xt_isr_unmask(uint32_t unmask) {
+    uint32_t flags = rtos_irq_save();
+    uint32_t en;
+    __asm__ volatile ("rsr %0, intenable" : "=r"(en));
+    en |= unmask;
+    __asm__ volatile ("wsr %0, intenable\n\trsync" :: "r"(en));
+    rtos_irq_restore(flags);
+}
+
+void _xt_isr_mask(uint32_t mask) {
+    uint32_t flags = rtos_irq_save();
+    uint32_t en;
+    __asm__ volatile ("rsr %0, intenable" : "=r"(en));
+    en &= ~mask;
+    __asm__ volatile ("wsr %0, intenable\n\trsync" :: "r"(en));
+    rtos_irq_restore(flags);
+}
+
+void xt_ints_on(uint32_t mask)  { _xt_isr_unmask(mask); }
+void xt_ints_off(uint32_t mask) { _xt_isr_mask(mask); }
+
+// ---------------------------------------------------------------------------
+// ZenRTOS-Backed ESP8266 Wi-Fi OSI Adapter (__wifi_* functions)
+// ---------------------------------------------------------------------------
+typedef struct {
+    tcb_t    *tcb;
+    uint32_t *stack;
+} osi_task_t;
+
+void *__wifi_task_create(void *task_func, const char *name, uint32_t stack_depth, void *param, uint32_t prio) {
+    uint32_t words = (stack_depth + 3U) / 4U;
+    if (words < 256U) words = 256U;
+    if (words > 768U) words = 768U; // Keep within ESP8266 80 KB DRAM budget
+    uint32_t *stk = (uint32_t *)wifi_heap_malloc(words * 4U);
+    osi_task_t *wrap = (osi_task_t *)wifi_heap_malloc(sizeof(osi_task_t));
+    if (!stk || !wrap) {
+        if (stk) wifi_heap_free(stk);
+        if (wrap) wifi_heap_free(wrap);
+        return NULL;
+    }
+    uint32_t zen_prio = (prio < 24U) ? (24U - prio) : 2U;
+    if (zen_prio < 2U) zen_prio = 2U;
+    if (zen_prio > 20U) zen_prio = 20U;
+    tcb_t *tcb = rtos_task_create_ex((rtos_task_func_t)task_func, param, zen_prio, stk, words, name ? name : "wifi");
+    if (!tcb) {
+        wifi_heap_free(stk);
+        wifi_heap_free(wrap);
+        return NULL;
+    }
+    wrap->tcb = tcb;
+    wrap->stack = stk;
+    return wrap;
+}
+
+void __wifi_task_delete(void *task) {
+    if (!task) {
+        rtos_task_delete(NULL);
+        return;
+    }
+    osi_task_t *wrap = (osi_task_t *)task;
+    tcb_t *t = wrap->tcb;
+    uint32_t *s = wrap->stack;
+    wifi_heap_free(wrap);
+    if (t) rtos_task_delete(t);
+    if (s) wifi_heap_free(s);
+}
+
+void __wifi_task_yield_from_isr(void) {
+    rtos_schedule();
+}
+
+void __wifi_task_delay(uint32_t tick) {
+    rtos_delay(tick ? tick : 1U);
+}
+
+uint32_t __wifi_task_get_max_priority(void) {
+    return 15U;
+}
+
+uint32_t __wifi_task_ms_to_ticks(uint32_t ms) {
+    return ms; // ZenRTOS tick = 1000 Hz (1 ms)
+}
+
+static uint32_t s_suspend_flags = 0;
+static uint32_t s_suspend_depth = 0;
+
+void __wifi_task_suspend_all(void) {
+    uint32_t f = rtos_irq_save();
+    if (s_suspend_depth == 0) s_suspend_flags = f;
+    s_suspend_depth++;
+}
+
+void __wifi_task_resume_all(void) {
+    if (s_suspend_depth > 0) {
+        s_suspend_depth--;
+        if (s_suspend_depth == 0) {
+            rtos_irq_restore(s_suspend_flags);
+        }
+    }
+}
+
+void *__wifi_task_top_sp(void) {
+    return current_tcb ? (void *)current_tcb->sp : NULL;
+}
+
+// Generic variable-item-size queue backed by ZenRTOS semaphores
+typedef struct {
+    uint8_t   *buf;
+    uint32_t   cap;
+    uint32_t   item_sz;
+    uint32_t   head;
+    uint32_t   tail;
+    uint32_t   count;
+    rtos_sem_t items_avail;
+    rtos_sem_t slots_free;
+} osi_queue_t;
+
+void *__wifi_queue_create(uint32_t queue_len, uint32_t item_size) {
+    if (queue_len == 0 || item_size == 0) return NULL;
+    osi_queue_t *q = (osi_queue_t *)wifi_heap_calloc(1, sizeof(osi_queue_t));
+    if (!q) return NULL;
+    q->buf = (uint8_t *)wifi_heap_malloc(queue_len * item_size);
+    if (!q->buf) {
+        wifi_heap_free(q);
+        return NULL;
+    }
+    q->cap = queue_len;
+    q->item_sz = item_size;
+    rtos_sem_init(&q->items_avail, 0, (int32_t)queue_len);
+    rtos_sem_init(&q->slots_free, (int32_t)queue_len, (int32_t)queue_len);
+    return q;
+}
+
+void __wifi_queue_delete(void *queue) {
+    if (!queue) return;
+    osi_queue_t *q = (osi_queue_t *)queue;
+    if (q->buf) wifi_heap_free(q->buf);
+    wifi_heap_free(q);
+}
+
+int __wifi_queue_send(void *queue, void *item, uint32_t block_time_tick, uint32_t pos) {
+    if (!queue || !item) return 0;
+    osi_queue_t *q = (osi_queue_t *)queue;
+    uint32_t timeout = (block_time_tick == OSI_FUNCS_TIME_BLOCKING) ? RTOS_WAIT_FOREVER : block_time_tick;
+    if (pos != OSI_QUEUE_SEND_OVERWRITE) {
+        if (!rtos_sem_wait(&q->slots_free, timeout)) return 0;
+    }
+    uint32_t flags = rtos_irq_save();
+    if (pos == OSI_QUEUE_SEND_FRONT) {
+        q->tail = (q->tail + q->cap - 1U) % q->cap;
+        memcpy(q->buf + (q->tail * q->item_sz), item, q->item_sz);
+        if (q->count < q->cap) q->count++;
+    } else {
+        if (pos == OSI_QUEUE_SEND_OVERWRITE && q->count >= q->cap) {
+            q->tail = (q->tail + 1U) % q->cap;
+            q->count--;
+        }
+        memcpy(q->buf + (q->head * q->item_sz), item, q->item_sz);
+        q->head = (q->head + 1U) % q->cap;
+        q->count++;
+    }
+    rtos_irq_restore(flags);
+    rtos_sem_signal(&q->items_avail);
+    return 1;
+}
+
+int __wifi_queue_send_from_isr(void *queue, void *item, int *hptw) {
+    if (!queue || !item) return 0;
+    osi_queue_t *q = (osi_queue_t *)queue;
+    uint32_t flags = rtos_irq_save();
+    if (q->count >= q->cap) {
+        rtos_irq_restore(flags);
+        return 0;
+    }
+    if (q->slots_free.count > 0) q->slots_free.count--;
+    memcpy(q->buf + (q->head * q->item_sz), item, q->item_sz);
+    q->head = (q->head + 1U) % q->cap;
+    q->count++;
+    bool woken = false;
+    rtos_sem_signal_from_isr(&q->items_avail, &woken);
+    rtos_irq_restore(flags);
+    if (hptw) *hptw = woken ? 1 : 0;
+    return 1;
+}
+
+int __wifi_queue_recv(void *queue, void *item, uint32_t block_time_tick) {
+    if (!queue || !item) return 0;
+    osi_queue_t *q = (osi_queue_t *)queue;
+    uint32_t timeout = (block_time_tick == OSI_FUNCS_TIME_BLOCKING) ? RTOS_WAIT_FOREVER : block_time_tick;
+    if (!rtos_sem_wait(&q->items_avail, timeout)) return 0;
+    uint32_t flags = rtos_irq_save();
+    memcpy(item, q->buf + (q->tail * q->item_sz), q->item_sz);
+    q->tail = (q->tail + 1U) % q->cap;
+    q->count--;
+    rtos_irq_restore(flags);
+    rtos_sem_signal(&q->slots_free);
+    return 1;
+}
+
+uint32_t __wifi_queue_msg_num(void *queue) {
+    return queue ? ((osi_queue_t *)queue)->count : 0U;
+}
+
+// Software Timers
+typedef struct {
+    rtos_timer_t tmr;
+    void       (*cb)(void *timer);
+    void        *arg;
+    uint32_t     period_ticks;
+    bool         auto_load;
+} osi_timer_t;
+
+static void osi_timer_trampoline(void *arg) {
+    osi_timer_t *t = (osi_timer_t *)arg;
+    if (t && t->cb) t->cb(t);
+}
+
+void *__wifi_timer_create(const char *name, uint32_t period_ticks, bool auto_load, void *arg, void (*cb)(void *timer)) {
+    (void)name;
+    osi_timer_t *t = (osi_timer_t *)wifi_heap_calloc(1, sizeof(osi_timer_t));
+    if (!t) return NULL;
+    t->cb = cb;
+    t->arg = arg;
+    t->period_ticks = period_ticks ? period_ticks : 1U;
+    t->auto_load = auto_load;
+    rtos_timer_init(&t->tmr, osi_timer_trampoline, t);
+    return t;
+}
+
+int __wifi_timer_reset(void *timer, uint32_t ticks) {
+    (void)ticks;
+    if (!timer) return 0;
+    osi_timer_t *t = (osi_timer_t *)timer;
+    rtos_timer_start(&t->tmr, t->period_ticks, t->auto_load);
+    return 1;
+}
+
+int __wifi_timer_stop(void *timer, uint32_t ticks) {
+    (void)ticks;
+    if (!timer) return 0;
+    osi_timer_t *t = (osi_timer_t *)timer;
+    rtos_timer_stop(&t->tmr);
+    return 1;
+}
+
+void *__wifi_semphr_create(uint32_t max, uint32_t init) {
+    rtos_sem_t *s = (rtos_sem_t *)wifi_heap_calloc(1, sizeof(rtos_sem_t));
+    if (!s) return NULL;
+    rtos_sem_init(s, (int32_t)init, (int32_t)(max ? max : 1U));
+    return s;
+}
+
+void __wifi_semphr_delete(void *semphr) {
+    if (semphr) wifi_heap_free(semphr);
+}
+
+int32_t __wifi_semphr_take(void *semphr, uint32_t block_time_tick) {
+    if (!semphr) return 0;
+    uint32_t timeout = (block_time_tick == OSI_FUNCS_TIME_BLOCKING) ? RTOS_WAIT_FOREVER : block_time_tick;
+    return rtos_sem_wait((rtos_sem_t *)semphr, timeout) ? 1 : 0;
+}
+
+int32_t __wifi_semphr_give(void *semphr) {
+    if (!semphr) return 0;
+    rtos_sem_signal((rtos_sem_t *)semphr);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Wi-Fi Driver State, PHY Init, Event Bridge & ZenNet L2 RX/TX
+// ---------------------------------------------------------------------------
+static volatile int32_t  g_wifi_state = 0; // 0=UNINIT, 1=IDLE, 2=SCANNING, 3=CONNECTING, 4=CONNECTED
+static volatile bool     g_scan_done  = false;
+static char              g_wifi_ssid[33];
+static rtos_timer_t      s_net_tick_timer;
+
+static void wifi_net_tick_cb(void *arg) {
+    (void)arg;
+    zen_net_tick(rtos_get_tick());
+}
+
+const esp_phy_init_data_t *esp_phy_get_init_data(void) {
+    return &phy_init_data;
+}
+
+void esp_phy_release_init_data(const esp_phy_init_data_t *data) {
+    (void)data;
+}
+
+esp_err_t esp_event_send(system_event_t *event) {
+    if (!event) return ESP_OK;
+    switch (event->event_id) {
+    case SYSTEM_EVENT_STA_START:
+        if (g_wifi_state < 1) g_wifi_state = 1;
+        break;
+    case SYSTEM_EVENT_SCAN_DONE:
+        g_scan_done = true;
+        if (g_wifi_state == 2) g_wifi_state = 1;
+        break;
+    case SYSTEM_EVENT_STA_CONNECTED:
+        g_wifi_state = 4;
+        bsp_uart_puts("[wifi] Connected to AP!\n");
+        zen_net_set_link(true);
+        zen_net_dhcp_start();
+        break;
+    case SYSTEM_EVENT_STA_DISCONNECTED:
+        g_wifi_state = 1;
+        bsp_uart_puts("[wifi] Disconnected from AP.\n");
+        zen_net_set_link(false);
+        break;
+    default:
+        break;
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_event_post(esp_event_base_t base, int32_t id, void *data, size_t sz, uint32_t ticks) {
+    (void)base; (void)data; (void)sz; (void)ticks;
+    system_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.event_id = (system_event_id_t)id;
+    return esp_event_send(&ev);
+}
+
+static esp_err_t wifi_sta_rx_cb(void *buffer, uint16_t len, void *eb) {
+    if (buffer && len >= 14U) {
+        zen_net_rx_frame((const uint8_t *)buffer, len);
+    }
+    if (eb) esp_wifi_internal_free_rx_buffer(eb);
+    return ESP_OK;
+}
+
+static int wifi_tx_done_cb(esp_aio_t *aio) {
+    if (aio && aio->arg) {
+        wifi_heap_free(aio->arg);
+    }
+    return ESP_OK;
+}
+
+// ZenNet L2 TX hook
+int32_t bsp_wifi_tx_frame(const uint8_t *frame, uint16_t len) {
+    if (!frame || len == 0 || g_wifi_state != 4) return -1;
+    uint8_t *raw = (uint8_t *)wifi_heap_malloc(len + EP_OFFSET);
+    if (!raw) return -2;
+    uint8_t *payload = raw + EP_OFFSET;
+    memcpy(payload, frame, len);
+    esp_aio_t aio;
+    aio.arg  = (char *)raw;
+    aio.cb   = wifi_tx_done_cb;
+    aio.fd   = WIFI_IF_STA;
+    aio.pbuf = (char *)payload;
+    aio.len  = len;
+    aio.ret  = 0;
+    int rc = ieee80211_output_pbuf(&aio);
+    if (rc != 0) {
+        wifi_heap_free(raw);
+        return -3;
+    }
+    return 0;
+}
+
+// Public BSP Wi-Fi API called by bsp/esp8266/wifi.zc
+int32_t bsp_wifi_init(void) {
+    if (g_wifi_state >= 1) return 0;
+
+    mac_init();
+    esp_wifi_set_rx_pbuf_mem_type(WIFI_RX_PBUF_DRAM);
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    cfg.nvs_enable = 0;
+    esp_err_t err = esp_wifi_init_internal(&cfg);
+    if (err != ESP_OK) return (int32_t)err;
+
+    // Register safe wpa_funcs table so scan_parse_beacon & STA state machine never jump to NULL
+    for (uint32_t i = 0; i < 32U; i++) {
+        s_wpa_funcs[i] = (uint32_t)(uintptr_t)wpa_dummy_cb;
+    }
+    (void)esp_wifi_register_wpa_cb_internal(s_wpa_funcs);
+
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) return (int32_t)err;
+
+    err = esp_wifi_start();
+    if (err != ESP_OK) return (int32_t)err;
+
+    (void)esp_wifi_internal_reg_rxcb(WIFI_IF_STA, wifi_sta_rx_cb);
+
+    uint8_t mac[6];
+    esp8266_read_factory_mac(mac);
+    zen_net_init(mac, (void *)bsp_wifi_tx_frame);
+    rtos_timer_init(&s_net_tick_timer, wifi_net_tick_cb, NULL);
+    rtos_timer_start(&s_net_tick_timer, 50U, true);
+
+    g_wifi_state = 1;
+    rtos_delay(100U); // Let ppT finish STA_START initialization
+    return 0;
+}
+
+int32_t bsp_wifi_get_state(void) { return g_wifi_state; }
+
+void bsp_wifi_get_mac(uint8_t out_mac[6]) {
+    esp8266_read_factory_mac(out_mac);
+}
+
+int32_t bsp_wifi_scan(wifi_ap_record_t *out_aps, uint16_t max_aps) {
+    if (bsp_wifi_init() != 0) return -1;
+    g_scan_done = false;
+    g_wifi_state = 2;
+    wifi_scan_config_t sc;
+    memset(&sc, 0, sizeof(sc));
+    esp_err_t err = esp_wifi_scan_start(&sc, false);
+    if (err != ESP_OK) {
+        g_wifi_state = 1;
+        return -2;
+    }
+    uint32_t start = rtos_get_tick();
+    while (!g_scan_done && (rtos_get_tick() - start) < 5000U) {
+        rtos_delay(50U);
+    }
+    uint16_t num = max_aps;
+    if (esp_wifi_scan_get_ap_records(&num, out_aps) != ESP_OK) {
+        return 0;
+    }
+    return (int32_t)num;
+}
+
+int32_t bsp_wifi_connect(const char *ssid, const char *pass) {
+    if (!ssid || ssid[0] == '\0') return -1;
+    if (bsp_wifi_init() != 0) return -2;
+
+    wifi_config_t wcfg;
+    memset(&wcfg, 0, sizeof(wcfg));
+    strncpy((char *)wcfg.sta.ssid, ssid, sizeof(wcfg.sta.ssid) - 1);
+    if (pass && pass[0] != '\0') {
+        strncpy((char *)wcfg.sta.password, pass, sizeof(wcfg.sta.password) - 1);
+    }
+    strncpy(g_wifi_ssid, ssid, sizeof(g_wifi_ssid) - 1);
+
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wcfg);
+    if (err != ESP_OK) return (int32_t)err;
+
+    g_wifi_state = 3;
+    return (int32_t)esp_wifi_connect();
+}
+
+int32_t bsp_wifi_disconnect(void) {
+    if (g_wifi_state < 1) return 0;
+    g_wifi_state = 1;
+    return (int32_t)esp_wifi_disconnect();
+}
