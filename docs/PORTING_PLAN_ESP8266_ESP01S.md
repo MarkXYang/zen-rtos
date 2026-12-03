@@ -1,6 +1,6 @@
 # Integration Plan & Next Steps: ZenRTOS on ESP8266 / ESP-01S (Xtensa LX106)
 
-**Target Module / Board:** Espressif **ESP-01S** (`ESP8266EX`, 26 MHz XTAL, 4 MB XMC SPI Flash, CH340C / FT232R USB-UART auto-reset programmer)  
+**Target Module / Board:** Espressif **ESP-01S** (`ESP8266EX`, 26 MHz XTAL, 1 MB / 8 Mbit XMC SPI Flash `JEDEC 0x144020`, USB-UART auto-reset programmer)  
 **CPU Architecture:** Single-Core 32-bit **Tensilica Xtensa LX106** (Diamond 106Micro, **Call0 ABI**, no Windowed or Loop options) @ 52 MHz (boot) / 80 MHz / 160 MHz  
 **Languages:** Zen-C (`.zc`), Freestanding C11 (`.c`), Xtensa Call0 Assembly (`.S`)  
 **Toolchain:** Zen-C Transpiler (`zc`) + Espressif Bare-Metal `xtensa-lx106-elf-gcc` 8.4.0 (`-ffreestanding -nostdlib`)  
@@ -34,19 +34,20 @@ Planning the next phases must respect ESP8266's tighter silicon envelope:
 | **ABI** | Windowed ABI (`entry`/`retw`) | **Call0 ABI (`call0`/`ret`)** | All ROM wrappers & Wi-Fi blobs use Call0 ABI |
 | **IRAM** | 128 KB (`0x40080000`) | **32 KB (`0x40100000`)** | Must move non-ISR code to Flash Cache XIP (`0x40200000`) before adding Wi-Fi/TLS |
 | **DRAM** | 192–320 KB (`0x3FFB0000`) | **80 KB (`0x3FFE8000`)** | Static buffers & Wi-Fi heap must be sized tightly (~35–40 KB Wi-Fi heap + ~25 KB RTOS/net) |
-| **SPI Flash** | 4 MB (`0x1000` boot) | **4 MB (`0x00000` boot, DOUT)** | Plenty of room for XIP IROM + OTA Slot B + `ZenFS` + `ZenKV` |
+| **SPI Flash** | 4 MB (`0x1000` boot) | **1 MB / 8 Mbit (`0x00000` boot, DOUT, `JEDEC 0x144020`)** | Universal 1 MB partition map fits Slot A + Slot B + `ZenFS` + `ZenKV` safely without wrap-around |
 | **Radios** | Wi-Fi 4 + BLE 4.2 | **Wi-Fi 4 (`802.11b/g/n`) only** | No BLE hardware; focus wireless stack on Wi-Fi + `ZenNet` |
 
 ---
 
-## 3. Proposed 4 MB SPI Flash Partition Map (ESP-01S)
+## 3. Universal 1 MB-Safe SPI Flash Partition Map (ESP-01S)
+
+Works identically on both **1 MB (8 Mbit)** and **4 MB (32 Mbit)** ESP-01S modules without flash wrap-around:
 
 ```text
-0x000000 .. 0x00FFFF  (  64 KB)  Slot A Bootable 0xE9 Image (IRAM + DRAM segments)
-0x010000 .. 0x0FFFFF  ( 960 KB)  Slot A IROM XIP Code (mapped at 0x40210000 via Flash Cache)
-0x100000 .. 0x1FFFFF  (1024 KB)  Slot B OTA Staging (verified SHA-256 before atomic commit)
-0x200000 .. 0x3DFFFF  (1920 KB)  ZenFS Log-Structured Flash Filesystem
-0x3E0000 .. 0x3FFFFF  ( 128 KB)  ZenKV Dual-Bank Wear-Leveled NVS (64 KB Bank A + 64 KB Bank B)
+0x000000 .. 0x07FFFF  (512 KB)  Slot A Active Firmware (0xE9 image + Phase 3 IROM XIP)
+0x080000 .. 0x0BFFFF  (256 KB)  Slot B OTA Staging   (mapped from logical 0x180000..0x1BFFFF)
+0x0C0000 .. 0x0DFFFF  (128 KB)  ZenFS (32 x 4 KB)    (mapped from logical 0x300000..0x31FFFF)
+0x0E0000 .. 0x0FFFFF  (128 KB)  ZenKV Bank 0 + 1     (mapped from logical 0x3E0000..0x3FFFFF)
 ```
 
 ---

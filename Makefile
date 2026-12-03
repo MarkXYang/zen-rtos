@@ -507,7 +507,12 @@ $(BUILD_DIR)/zen_rtos_esp8266.elf: kernel/rtos.c \
                                    arch/xtensa/lx106/vectors.S \
                                    arch/xtensa/lx106/context.S \
                                    bsp/esp8266/startup.S \
+                                   bsp/esp8266/flash_hal.c \
                                    $(BUILD_DIR)/esp8266_zc.c \
+                                   $(BUILD_DIR)/zen_kv_zc.c \
+                                   $(BUILD_DIR)/zen_fs_zc.c \
+                                   $(BUILD_DIR)/zen_ota_zc.c \
+                                   $(BUILD_DIR)/zen_tls_crypto_zc.c \
                                    app/main_zc.c \
                                    bsp/esp8266/link.ld
 	@if [ ! -x "$(XTENSA_LX106_CC)" ] && ! command -v "$(XTENSA_LX106_CC)" >/dev/null 2>&1; then \
