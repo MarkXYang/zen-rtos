@@ -145,7 +145,7 @@ CFLAGS_ESP8266   ?= -mlongcalls -mtext-section-literals \
                     -Ikernel/include -Ibsp/esp8266 -Iarch/xtensa/lx106 \
                     -fdata-sections -ffunction-sections
 
-LDFLAGS_ESP8266  ?= -nostdlib -Wl,-T,bsp/esp8266/link.ld -Wl,--gc-sections
+LDFLAGS_ESP8266  ?= -nostdlib -Wl,-T,bsp/esp8266/link_xip.ld -Wl,--gc-sections
 
 BUILD_DIR     := build
 
@@ -507,6 +507,7 @@ $(BUILD_DIR)/zen_rtos_esp8266.elf: kernel/rtos.c \
                                    arch/xtensa/lx106/vectors.S \
                                    arch/xtensa/lx106/context.S \
                                    bsp/esp8266/startup.S \
+                                   bsp/esp8266/xip_boot.c \
                                    bsp/esp8266/flash_hal.c \
                                    $(BUILD_DIR)/esp8266_zc.c \
                                    $(BUILD_DIR)/zen_kv_zc.c \
@@ -514,7 +515,7 @@ $(BUILD_DIR)/zen_rtos_esp8266.elf: kernel/rtos.c \
                                    $(BUILD_DIR)/zen_ota_zc.c \
                                    $(BUILD_DIR)/zen_tls_crypto_zc.c \
                                    app/main_zc.c \
-                                   bsp/esp8266/link.ld
+                                   bsp/esp8266/link_xip.ld
 	@if [ ! -x "$(XTENSA_LX106_CC)" ] && ! command -v "$(XTENSA_LX106_CC)" >/dev/null 2>&1; then \
 		./scripts/fetch_esp8266_toolchain.sh; \
 	fi

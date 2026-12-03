@@ -26,7 +26,8 @@ extern fn zen_fs_get_entry(idx: u32, out_name: char*, cap: usize, out_size: u32*
 extern fn zen_ota_verify_staged(out_size: u32*, out_sha256: u8*) -> bool;
 extern fn zen_ota_apply() -> i32;
 
-// 1. Hardware Watchdog Registers (Base 0x60000900)
+// 1. System & Hardware Watchdog Registers
+def DPORT_CPU_FREQ_ADDR: u32           = 0x3FF00014; // Bit 0: 0 = 80 MHz, 1 = 160 MHz
 def WDT_CTL_ADDR: u32                  = 0x60000900; // Bit 0 = WDT enable
 def WDT_OP_ADDR: u32                   = 0x60000904; // Stage 0 reload value
 def WDT_OP_ND_ADDR: u32                = 0x60000908; // Stage 1 reload value
@@ -53,12 +54,13 @@ def UART0_CONF0_ADDR: u32              = 0x60000020;
 def UART0_CONF1_ADDR: u32              = 0x60000024;
 def UART0_CPU_IRQ_NUM: u32             = 5;          // Hardwired Level-1 CPU IRQ #5 on ESP8266
 
-// Deterministic 52 MHz ROM boot clock on 26 MHz XTAL (ESP-01S): CPU_CLK = APB_CLK = 52 MHz
-def ESP8266_CPU_FREQ_HZ: u32           = 52000000;
+// 80 MHz BBPLL clock on 26 MHz XTAL (ESP-01S): APB_CLK = 80 MHz, CPU_CLK = 80 or 160 MHz
+def ESP8266_CPU_FREQ_HZ: u32           = 80000000;
 
 // Interrupt-driven 128-byte UART0 RX Ring Buffer & Shell State
 def UART_RX_BUF_SIZE: u32              = 128;
-let g_ccount_step: u32 = 52000;        // 52 MHz / 1000 Hz = 52,000 cycles per 1 ms tick
+let g_cpu_freq_mhz: u32 = 80;
+let g_ccount_step: u32 = 80000;        // 80 MHz / 1000 Hz = 80,000 cycles per 1 ms tick
 let g_uart_rx_buf: char[128];
 let g_uart_rx_head: u32 = 0;
 let g_uart_rx_tail: u32 = 0;
@@ -112,9 +114,43 @@ fn bsp_get_cpu_freq_hz() -> u32 {
 // Exported for bsp/esp8266/startup.S (called before main())
 @used
 fn bsp_early_init() {
-    // Disable ESP8266 hardware watchdog timer (clear bit 0 of WDT_CTL)
+    // 1. Disable ESP8266 hardware watchdog timer (clear bit 0 of WDT_CTL)
     let ctl: u32 = mmio_read32(WDT_CTL_ADDR);
     mmio_write32(WDT_CTL_ADDR, ctl & ~(1 << 0));
+
+    // 2. Configure BBPLL (26 MHz XTAL -> 320 MHz PLL -> 80 MHz APB & CPU clock)
+    raw {
+        typedef void (*rom_i2c_wr_fn)(uint8_t block, uint8_t host_id, uint8_t reg_addr, uint8_t data);
+        typedef void (*rom_update_cpu_fn)(uint32_t mhz);
+        ((rom_i2c_wr_fn)0x400072D8UL)(103, 4, 1, 0x88);
+        ((rom_i2c_wr_fn)0x400072D8UL)(103, 4, 2, 0x91);
+        *(volatile uint32_t *)0x3FF00014UL &= ~1UL;
+        ((rom_update_cpu_fn)0x40002F04UL)(80UL);
+    }
+    g_cpu_freq_mhz = 80;
+    g_ccount_step = 80000;
+}
+
+fn bsp_set_cpu_freq_mhz(mhz: u32) -> bool {
+    if mhz != 80 && mhz != 160 {
+        return false;
+    }
+    let flags: u32 = rtos::rtos_irq_save();
+    if mhz == 160 {
+        mmio_write32(DPORT_CPU_FREQ_ADDR, mmio_read32(DPORT_CPU_FREQ_ADDR) | 1);
+        g_ccount_step = 160000;
+    } else {
+        mmio_write32(DPORT_CPU_FREQ_ADDR, mmio_read32(DPORT_CPU_FREQ_ADDR) & ~1);
+        g_ccount_step = 80000;
+    }
+    raw {
+        typedef void (*rom_update_cpu_fn)(uint32_t mhz);
+        ((rom_update_cpu_fn)0x40002F04UL)(mhz);
+    }
+    g_cpu_freq_mhz = mhz;
+    bsp_ack_ccount_timer();
+    rtos::rtos_irq_restore(flags);
+    return true;
 }
 
 // Exported for arch/xtensa/lx106/context.S (1000 Hz CCOUNT / CCOMPARE0 tick acknowledge)
@@ -736,7 +772,7 @@ fn bsp_shell_prompt() {
 fn bsp_shell_banner() {
     bsp_uart_puts("\n=============================================================\n");
     bsp_uart_puts("  ZenRTOS Interactive Shell (zensh v1.2) - ESP8266 ESP-01S   \n");
-    bsp_uart_puts("  Xtensa LX106 (Call0 ABI, 52 MHz, 32K IRAM, 80K DRAM)       \n");
+    bsp_uart_puts("  Xtensa LX106 (Call0, 80/160 MHz PLL, Flash XIP, 80K DRAM)  \n");
     bsp_uart_puts("  Type 'help' for available RTOS inspection commands.        \n");
     bsp_uart_puts("  Type 'log off' to stop periodic telemetry printout.        \n");
     bsp_uart_puts("=============================================================\n");
@@ -765,6 +801,7 @@ fn bsp_shell_exec(raw_cmd: char*, sensor_q: rtos::rtos_queue_t*,
         bsp_uart_puts("  kv [...]        - Wear-leveled dual-bank NVS (set/get/del/list/stats/format)\n");
         bsp_uart_puts("  fs [...]        - Micro Flash Filesystem (ls/write/cat/rm/df/format)\n");
         bsp_uart_puts("  ota [...]       - Streaming OTA (status/verify/apply)\n");
+        bsp_uart_puts("  cpu [80|160]    - Show or switch ESP8266 CPU PLL clock (80/160 MHz)\n");
         bsp_uart_puts("  led on|off      - Turn GPIO2 blue LED ON or OFF (active-LOW)\n");
         bsp_uart_puts("  led toggle      - Toggle GPIO2 blue LED state\n");
         bsp_uart_puts("  led blink       - Resume automatic 1 Hz RTOS LED blinking task\n");
@@ -867,6 +904,18 @@ fn bsp_shell_exec(raw_cmd: char*, sensor_q: rtos::rtos_queue_t*,
         bsp_cmd_fs(cmd);
     } else if bsp_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
         bsp_cmd_ota(cmd);
+    } else if bsp_streq(cmd, "cpu") {
+        bsp_uart_puts("ESP8266 CPU Clock: ");
+        bsp_uart_putdec(g_cpu_freq_mhz);
+        bsp_uart_puts(" MHz (APB=80 MHz, CCOUNT step=");
+        bsp_uart_putdec(g_ccount_step);
+        bsp_uart_puts(" cycles/ms)\n");
+    } else if bsp_streq(cmd, "cpu 80") {
+        bsp_set_cpu_freq_mhz(80);
+        bsp_uart_puts("ESP8266 CPU switched to 80 MHz (APB=80 MHz).\n");
+    } else if bsp_streq(cmd, "cpu 160") {
+        bsp_set_cpu_freq_mhz(160);
+        bsp_uart_puts("ESP8266 CPU switched to 160 MHz Turbo (APB=80 MHz).\n");
     } else if bsp_streq(cmd, "led on") || bsp_streq(cmd, "ledon") {
         *led_auto_blink = 0;
         bsp_set_led(true);
@@ -926,7 +975,8 @@ fn bsp_shell_exec(raw_cmd: char*, sensor_q: rtos::rtos_queue_t*,
         bsp_uart_puts("Rebooting ESP8266 ESP-01S...\n");
         // Wait briefly for TX FIFO to drain
         while ((mmio_read32(UART0_STATUS_ADDR) >> 16) & 0xFF) != 0 {}
-        // Release GPIO2 HIGH so ESP-01S boot-straps into SPI Flash boot mode (not SDIO/download!)
+        // Restore 80 MHz CPU divider & release GPIO2 HIGH before WDT reset
+        mmio_write32(DPORT_CPU_FREQ_ADDR, mmio_read32(DPORT_CPU_FREQ_ADDR) & ~1);
         mmio_write32(GPIO_OUT_W1TS_ADDR, (1 << LED_GPIO_PIN));
         mmio_write32(GPIO_ENABLE_W1TC_ADDR, (1 << LED_GPIO_PIN));
         // Trigger immediate hardware watchdog reset

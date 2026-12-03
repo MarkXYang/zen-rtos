@@ -40,12 +40,21 @@ _start:
     addi    a2, a2, 4
     j       1b
 2:
-    /* 5. Disable ESP8266 hardware watchdog before entering main() */
+    /* 5. Optional SPI Flash Cache XIP init (runs from IRAM before any IROM access) */
+    call0   bsp_init_xip_cache
+
+    /* 6. Disable ESP8266 hardware watchdog & init PLL before entering main() */
     call0   bsp_early_init
 
-    /* 6. Enter Zen-C application main() */
+    /* 7. Enter Zen-C application main() */
     call0   main
 
 3:
     waiti   0
     j       3b
+
+    .align 4
+    .weak bsp_init_xip_cache
+    .type bsp_init_xip_cache, @function
+bsp_init_xip_cache:
+    ret
