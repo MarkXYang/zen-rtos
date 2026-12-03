@@ -1,6 +1,7 @@
 # ZenRTOS Makefile
 # Targets: STM32L476RG (ARM Cortex-M4F), ESP32-C6-Pico (RISC-V RV32IMAC),
-#          ESP-WROOM-32 (Xtensa LX6), NXP i.MX RT1021 (ARM Cortex-M7) & Linux Host Test Suite
+#          ESP-WROOM-32 (Xtensa LX6), ESP8266 ESP-01S (Xtensa LX106),
+#          NXP i.MX RT1021 (ARM Cortex-M7) & Linux Host Test Suite
 
 ZC            ?= /home/mark/code/Zen-C/zc
 CLANG         ?= clang
@@ -133,9 +134,22 @@ ESP32_WIFI_LIBS := -Wl,--start-group \
                    $(ESP32_WIFI_DIR)/lib/libbtdm_app.a \
                    -Wl,--end-group
 
+# ESP8266 / ESP-01S Target Flags (Espressif Bare-Metal GCC Xtensa LX106, Call0 ABI)
+XTENSA_LX106_DIR := third_party/xtensa-lx106-elf/bin
+XTENSA_LX106_CC  ?= $(if $(shell command -v xtensa-lx106-elf-gcc 2>/dev/null),xtensa-lx106-elf-gcc,$(XTENSA_LX106_DIR)/xtensa-lx106-elf-gcc)
+CFLAGS_ESP8266   ?= -mlongcalls -mtext-section-literals \
+                    -Os -Wall -Wextra -ffreestanding \
+                    -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+                    -Wno-incompatible-pointer-types \
+                    -DRTOS_ARCH_XTENSA_LX106 -DZC_FUNC= -DZC_GLOBAL= \
+                    -Ikernel/include -Ibsp/esp8266 -Iarch/xtensa/lx106 \
+                    -fdata-sections -ffunction-sections
+
+LDFLAGS_ESP8266  ?= -nostdlib -Wl,-T,bsp/esp8266/link.ld -Wl,--gc-sections
+
 BUILD_DIR     := build
 
-.PHONY: all build esp32c6 esp32c6-wifi esp32 esp32-wifi rt1021 test zenc flash flash-esp32c6 flash-esp32c6-wifi flash-esp32 flash-esp32-wifi flash-rt1021 shell shell-esp32c6 shell-esp32 shell-rt1021 clean
+.PHONY: all build esp32c6 esp32c6-wifi esp32 esp32-wifi esp8266 rt1021 test zenc flash flash-esp32c6 flash-esp32c6-wifi flash-esp32 flash-esp32-wifi flash-esp8266 flash-rt1021 shell shell-esp32c6 shell-esp32 shell-esp8266 shell-rt1021 clean
 
 all: build
 
@@ -153,7 +167,7 @@ $(BUILD_DIR)/test_scheduler: tests/host/test_scheduler.c kernel/rtos.c $(BUILD_D
 # ----------------------------------------------------------------------
 # Target 2: Zen-C Freestanding Transpilation (app/main.zc + BSP .zc)
 # ----------------------------------------------------------------------
-zenc: app/main_zc.c $(BUILD_DIR)/stm32l476_zc.c $(BUILD_DIR)/esp32c6_zc.c $(BUILD_DIR)/esp32_zc.c $(BUILD_DIR)/rt1021_zc.c
+zenc: app/main_zc.c $(BUILD_DIR)/stm32l476_zc.c $(BUILD_DIR)/esp32c6_zc.c $(BUILD_DIR)/esp32_zc.c $(BUILD_DIR)/esp8266_zc.c $(BUILD_DIR)/rt1021_zc.c
 
 app/main_zc.c: app/main.zc kernel/include/rtos.h
 	@echo "--- Transpiling Zen-C Application (app/main.zc) to C ---"
@@ -293,6 +307,11 @@ $(BUILD_DIR)/esp32_wifi_zc.c: bsp/esp32/wifi.zc kernel/include/rtos.h
 	@mkdir -p $(BUILD_DIR)
 	@echo "--- Transpiling Zen-C ESP-WROOM-32 Wi-Fi Shell (bsp/esp32/wifi.zc) to C ---"
 	$(ZC) transpile --freestanding bsp/esp32/wifi.zc -Ikernel/include -o $(BUILD_DIR)/esp32_wifi_zc.c
+
+$(BUILD_DIR)/esp8266_zc.c: bsp/esp8266/esp8266.zc kernel/include/rtos.h
+	@mkdir -p $(BUILD_DIR)
+	@echo "--- Transpiling Zen-C ESP8266 ESP-01S BSP (bsp/esp8266/esp8266.zc) to C ---"
+	$(ZC) transpile --freestanding bsp/esp8266/esp8266.zc -Ikernel/include -o $(BUILD_DIR)/esp8266_zc.c
 
 # ----------------------------------------------------------------------
 # Target 3: STM32L476 Bare-Metal Binary Build (from app/main.zc + stm32l476.zc)
@@ -477,6 +496,29 @@ $(BUILD_DIR)/zen_rtos_esp32_wifi.elf: kernel/rtos.c \
 $(BUILD_DIR)/zen_rtos_esp32_wifi.bin: $(BUILD_DIR)/zen_rtos_esp32_wifi.elf
 	python3 scripts/esp32_load.py --image-only $< $@
 
+# ----------------------------------------------------------------------
+# Target 7: ESP8266 / ESP-01S Bare-Metal Xtensa LX106 Build (Call0 ABI)
+# ----------------------------------------------------------------------
+esp8266: $(BUILD_DIR)/zen_rtos_esp8266.bin $(BUILD_DIR)/zen_rtos_esp8266.elf
+	@echo "--- ESP8266 ESP-01S (Xtensa LX106) ZenRTOS Build Complete ---"
+	@ls -lh $(BUILD_DIR)/zen_rtos_esp8266.elf $(BUILD_DIR)/zen_rtos_esp8266.bin
+
+$(BUILD_DIR)/zen_rtos_esp8266.elf: kernel/rtos.c \
+                                   arch/xtensa/lx106/vectors.S \
+                                   arch/xtensa/lx106/context.S \
+                                   bsp/esp8266/startup.S \
+                                   $(BUILD_DIR)/esp8266_zc.c \
+                                   app/main_zc.c \
+                                   bsp/esp8266/link.ld
+	@if [ ! -x "$(XTENSA_LX106_CC)" ] && ! command -v "$(XTENSA_LX106_CC)" >/dev/null 2>&1; then \
+		./scripts/fetch_esp8266_toolchain.sh; \
+	fi
+	@mkdir -p $(BUILD_DIR)
+	$(XTENSA_LX106_CC) $(CFLAGS_ESP8266) $(LDFLAGS_ESP8266) $(filter-out %.ld,$^) -lgcc -o $@
+
+$(BUILD_DIR)/zen_rtos_esp8266.bin: $(BUILD_DIR)/zen_rtos_esp8266.elf
+	python3 scripts/esp8266_load.py --image-only $< $@
+
 flash: build
 	openocd -f interface/stlink.cfg -f target/stm32l4x.cfg \
 		-c "program $(BUILD_DIR)/zen_rtos.elf verify reset exit"
@@ -492,6 +534,11 @@ flash-esp32: esp32
 
 flash-esp32-wifi: esp32-wifi
 	python3 scripts/esp32_load.py /dev/ttyUSB0 $(BUILD_DIR)/zen_rtos_esp32_wifi.elf
+
+ESP8266_PORT     ?= /dev/ttyUSB0
+
+flash-esp8266: esp8266
+	python3 scripts/esp8266_load.py $(ESP8266_PORT) $(BUILD_DIR)/zen_rtos_esp8266.elf
 
 flash-rt1021: rt1021
 	@if [ "$(RT1021_BOOT)" = "ram" ]; then \
@@ -510,6 +557,9 @@ shell-esp32c6:
 
 shell-esp32:
 	python3 -m serial.tools.miniterm --dtr 0 --rts 0 --eol CR /dev/ttyUSB0 115200
+
+shell-esp8266:
+	python3 -m serial.tools.miniterm --dtr 0 --rts 0 --eol CR $(ESP8266_PORT) 115200
 
 shell-rt1021:
 	python3 -m serial.tools.miniterm --eol CR /dev/ttyACM0 115200

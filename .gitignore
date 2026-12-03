@@ -4,6 +4,8 @@ app/main_zc.c
 *.elf
 *.bin
 *.o
+__pycache__/
+*.pyc
 
 # Editor files
 .DS_Store
@@ -14,4 +16,5 @@ app/main_zc.c
 .idea/
 third_party/esp32c6_wifi/
 third_party/xtensa-esp-elf/
+third_party/xtensa-lx106-elf/
 third_party/esp32_wifi/

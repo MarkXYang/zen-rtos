@@ -40,7 +40,7 @@ void rtos_irq_restore(uint32_t flags) {
 static inline void rtos_trigger_pendsv(void) {
     CLINT_MSIP_REG = 1UL;
 }
-#elif defined(RTOS_ARCH_XTENSA)
+#elif defined(RTOS_ARCH_XTENSA) || defined(RTOS_ARCH_XTENSA_LX106)
 #define SCB_CFSR          ({ uint32_t _v; __asm volatile ("rsr %0, exccause" : "=r"(_v)); _v; })
 #define SCB_HFSR          ({ uint32_t _v; __asm volatile ("rsr %0, ps" : "=r"(_v)); _v; })
 #define SCB_MMFAR         ({ uint32_t _v; __asm volatile ("rsr %0, excvaddr" : "=r"(_v)); _v; })
@@ -48,7 +48,11 @@ static inline void rtos_trigger_pendsv(void) {
 
 uint32_t rtos_irq_save(void) {
     uint32_t flags;
+#if defined(RTOS_ARCH_XTENSA_LX106)
+    __asm volatile ("rsil %0, 15" : "=r"(flags) : : "memory");
+#else
     __asm volatile ("rsil %0, 3" : "=r"(flags) : : "memory");
+#endif
     return flags;
 }
 
@@ -174,7 +178,7 @@ static void rtos_idle_task(void *arg) {
     (void)arg;
     while (1) {
 #ifndef RTOS_HOST_TEST
-#if defined(RTOS_ARCH_XTENSA)
+#if defined(RTOS_ARCH_XTENSA) || defined(RTOS_ARCH_XTENSA_LX106)
         __asm volatile ("waiti 0");
 #else
         __asm volatile ("wfi");
@@ -308,6 +312,19 @@ tcb_t *rtos_task_create_ex(rtos_task_func_t func, void *arg, uint32_t priority,
     sp[3] = (uint32_t)(uintptr_t)top;                                               // a1: caller SP before entry rotates
     sp[6] = (1UL << 30) | ((uint32_t)(uintptr_t)xtensa_task_exit_trampoline & 0x3FFFFFFFUL); // a4 -> callee a0 (retw target)
     sp[8] = (uint32_t)(uintptr_t)arg;                                               // a6 -> callee a2 (void *arg)
+    t->sp = sp;
+#elif defined(RTOS_ARCH_XTENSA_LX106) && !defined(RTOS_HOST_TEST)
+    // Align to 16 bytes per Xtensa Call0 ABI and build 24-word (96-byte) initial frame.
+    uint32_t *top = (uint32_t *)(((uintptr_t)&stack_buf[stack_size_words - 1]) & ~0xFUL);
+    uint32_t *sp = top - 24;
+    for (int i = 0; i < 24; i++) {
+        sp[i] = 0x00000000;
+    }
+    sp[0] = (uint32_t)(uintptr_t)func;                // PC (EPC1): task entry
+    sp[1] = 0x00000020UL;                             // PS: UM=1, EXCM=0, INTLEVEL=0 (Call0)
+    sp[2] = (uint32_t)(uintptr_t)rtos_task_exit_hook; // a0: Call0 return address
+    sp[3] = (uint32_t)(uintptr_t)top;                 // a1: task SP
+    sp[4] = (uint32_t)(uintptr_t)arg;                 // a2: void *arg parameter
     t->sp = sp;
 #else
     // Point to top of stack, aligned to 8 bytes
@@ -951,7 +968,7 @@ void rtos_fault_capture(uint32_t *fault_sp) {
 extern void rtos_start_first_task(uint32_t *sp);
 #ifdef RTOS_ARCH_RISCV
 extern void bsp_start_mtimer(uint32_t cpu_freq_hz, uint32_t tick_freq_hz);
-#elif defined(RTOS_ARCH_XTENSA)
+#elif defined(RTOS_ARCH_XTENSA) || defined(RTOS_ARCH_XTENSA_LX106)
 extern void bsp_start_ccount_timer(uint32_t cpu_freq_hz, uint32_t tick_freq_hz);
 #endif
 
@@ -973,7 +990,7 @@ void rtos_start(uint32_t cpu_freq_hz, uint32_t tick_freq_hz) {
     // Enable CLINT Machine Software Interrupt (MSIE = bit 3) & Machine Timer Interrupt (MTIE = bit 7)
     uint32_t mie_mask = (1UL << 3) | (1UL << 7);
     __asm volatile ("csrs mie, %0" : : "r"(mie_mask));
-#elif defined(RTOS_ARCH_XTENSA)
+#elif defined(RTOS_ARCH_XTENSA) || defined(RTOS_ARCH_XTENSA_LX106)
     bsp_start_ccount_timer(cpu_freq_hz, tick_freq_hz);
     // Enable Xtensa Core Timer0 (IRQ 6) & Software Interrupt SW1 (IRQ 7), preserving UART0 etc.
     uint32_t cur_en;
