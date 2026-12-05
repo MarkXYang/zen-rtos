@@ -239,6 +239,8 @@ fn bsp_wdt_enable() {
     mmio_write32(WDT_OP_ADDR, 12);
     mmio_write32(WDT_OP_ND_ADDR, 12);
     mmio_write32(WDT_RST_ADDR, 0x73);
+    // Route WDT Stage-0 edge interrupt to CPU IRQ #8 (DPORT_EDGE_INT_ENABLE bit 0)
+    mmio_write32(0x3FF00004, mmio_read32(0x3FF00004) | 1);
     mmio_write32(WDT_CTL_ADDR, 1);
     raw {
         uint32_t en;
