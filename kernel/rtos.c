@@ -603,16 +603,26 @@ RTOS_IRAM_FN bool rtos_sem_wait(rtos_sem_t *sem, uint32_t timeout_ticks) {
 
 #if defined(RTOS_ARCH_XTENSA_LX106) && !defined(RTOS_HOST_TEST)
     // Blocking while Level-1 IRQs are masked (PS.INTLEVEL != 0) can never switch tasks
-    // and would spin forever until WDT reset. Log caller RA & fail cleanly instead.
+    // and would spin forever until WDT reset. Save caller RA into RTC_DIAG & fail cleanly.
     if ((flags & 0x0FU) != 0U) {
-        extern void bsp_uart_puts(char *s);
-        extern void bsp_uart_puthex(uint32_t val);
+        static uint32_t s_sem_bug_cnt = 0;
+        volatile uint32_t *rtc = (volatile uint32_t *)0x60001200UL;
         uint32_t ra = (uint32_t)(uintptr_t)__builtin_return_address(0);
-        bsp_uart_puts("\n[RTOS BUG] sem_wait PS=");
-        bsp_uart_puthex(flags);
-        bsp_uart_puts(" RA=");
-        bsp_uart_puthex(ra);
-        bsp_uart_puts("\n");
+        s_sem_bug_cnt++;
+        rtc[0] = 0x5A435253UL; // magic
+        rtc[1] = g_system_ticks;
+        rtc[2] = 0xEE000000UL | (flags & 0xFFU);
+        rtc[3] = s_sem_bug_cnt;
+        rtc[4] = ra;           // crit_ra field holds exact caller RA!
+        if (s_sem_bug_cnt <= 3U) {
+            extern void bsp_uart_puts(char *s);
+            extern void bsp_uart_puthex(uint32_t val);
+            bsp_uart_puts("\n[RTOS BUG] sem_wait PS=");
+            bsp_uart_puthex(flags);
+            bsp_uart_puts(" RA=");
+            bsp_uart_puthex(ra);
+            bsp_uart_puts("\n");
+        }
         rtos_irq_restore(flags);
         return false;
     }
