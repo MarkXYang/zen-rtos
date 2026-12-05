@@ -28,6 +28,16 @@ extern fn zen_ota_apply() -> i32;
 extern fn bsp_wifi_irq_dispatch(pending_mask: u32);
 extern fn bsp_wifi_shell_cmd(cmd: char*) -> bool;
 
+raw {
+typedef bool (*bsp_shell_app_cb_t)(const char *cmd);
+static bsp_shell_app_cb_t s_bsp_shell_app_cb = (bsp_shell_app_cb_t)0;
+void bsp_register_shell_cmd(bsp_shell_app_cb_t cb) { s_bsp_shell_app_cb = cb; }
+static bool bsp_call_shell_app_cb(char *cmd) {
+    return s_bsp_shell_app_cb ? s_bsp_shell_app_cb(cmd) : false;
+}
+}
+extern fn bsp_call_shell_app_cb(cmd: char*) -> bool;
+
 // 1. System & Hardware Watchdog Registers
 def DPORT_CPU_FREQ_ADDR: u32           = 0x3FF00014; // Bit 0: 0 = 80 MHz, 1 = 160 MHz
 def WDT_CTL_ADDR: u32                  = 0x60000900; // Bit 0 = WDT enable
@@ -939,6 +949,8 @@ fn bsp_shell_exec(raw_cmd: char*, sensor_q: rtos::rtos_queue_t*,
     } else if bsp_starts_with(cmd, "gpio ") {
         bsp_cmd_gpio(cmd);
     } else if bsp_wifi_shell_cmd(cmd) {
+        return;
+    } else if bsp_call_shell_app_cb(cmd) {
         return;
     } else if bsp_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
         bsp_cmd_ota(cmd);
