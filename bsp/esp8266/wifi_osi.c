@@ -141,8 +141,14 @@ static inline uint32_t osi_read_ccount(void) {
     return c;
 }
 
+extern uint8_t  NMIIrqIsOn;
+extern uint32_t WDEV_INTEREST_EVENT;
+
 __attribute__((section(".iram0.text")))
 void vPortEnterCritical(void) {
+    // Never touch task critical-section state from inside WDEV NMI (PS=0x23),
+    // otherwise NMI can overwrite s_crit_flags with 0x23 and leak INTLEVEL=3 into a task!
+    if (NMIIrqIsOn != 0) return;
     uint32_t f = rtos_irq_save();
     if (s_crit_depth == 0) {
         s_crit_flags = f;
@@ -156,6 +162,7 @@ void vPortEnterCritical(void) {
 
 __attribute__((section(".iram0.text")))
 void vPortExitCritical(void) {
+    if (NMIIrqIsOn != 0) return;
     if (s_crit_depth > 0) {
         s_crit_depth--;
         RTC_DIAG->crit_depth = s_crit_depth;
@@ -171,9 +178,6 @@ void vPortExitCritical(void) {
         s_crit_underflow++;
     }
 }
-
-extern uint8_t  NMIIrqIsOn;
-extern uint32_t WDEV_INTEREST_EVENT;
 
 #define NMI_INT_ENABLE_REG   (*(volatile uint32_t *)0x3FF00000UL)
 #define INT_ENA_WDEV_REG     (*(volatile uint32_t *)0x3FF20C18UL)
