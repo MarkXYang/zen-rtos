@@ -22,6 +22,7 @@ struct HeapBlock {
 let g_heap_head: HeapBlock* = (HeapBlock*)0;
 let g_heap_base: usize = 0;
 let g_heap_end: usize  = 0;
+let g_heap_oom_cnt: u32 = 0;
 
 @inline
 fn heap_align_up(n: usize) -> usize {
@@ -109,8 +110,14 @@ fn wifi_heap_malloc(size_in: usize) -> void* {
         curr = curr.next;
     }
 
+    g_heap_oom_cnt = g_heap_oom_cnt + 1;
     rtos::rtos_irq_restore(flags);
     return (void*)0;
+}
+
+@used
+fn wifi_heap_oom_count() -> u32 {
+    return g_heap_oom_cnt;
 }
 
 @used

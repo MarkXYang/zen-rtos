@@ -775,6 +775,7 @@ fn wifi_wpa2_sta_rx_eapol(_src_addr: u8*, buf: u8*, len: u32) -> i32 {
             if wpa2_aes_unwrap(&s_ptk[16], n_blocks, kd, &plain[0]) == 0 &&
                extract_gtk_kde(&plain[0], n_blocks * 8, &gtk[0], &gtk_len, &gtk_idx) {
                 let _grc: i32 = install_gtk_now(&gtk[0], gtk_len, gtk_idx, rsc);
+                bsp_uart_puts("[wpa2] GTK rekey\n");
             }
         }
         let gm2_info: u16 = (u16)((u32)key_ver | (1 << 8) | (1 << 9));

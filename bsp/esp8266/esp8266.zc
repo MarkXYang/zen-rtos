@@ -230,16 +230,26 @@ fn bsp_gpio_read(pin: u32) -> bool {
     return (mmio_read32(GPIO_IN_ADDR) & (1 << pin)) != 0;
 }
 
-// Hardware Watchdog Timer (~6.5 s total: stage0=12 (~3.2 s) + stage1=12 (~3.2 s))
+// Hardware Watchdog Timer (~6.5 s total: stage0=12 (~3.2 s) IRQ #8 + stage1=12 (~3.2 s) reset)
+let g_wdt_dumped: bool = false;
+
 fn bsp_wdt_enable() {
+    g_wdt_dumped = false;
     mmio_write32(WDT_CTL_ADDR, 0);
     mmio_write32(WDT_OP_ADDR, 12);
     mmio_write32(WDT_OP_ND_ADDR, 12);
     mmio_write32(WDT_RST_ADDR, 0x73);
     mmio_write32(WDT_CTL_ADDR, 1);
+    raw {
+        uint32_t en;
+        __asm volatile ("rsr %0, intenable" : "=r"(en));
+        en |= (1UL << 8);
+        __asm volatile ("wsr %0, intenable\n\trsync" : : "r"(en));
+    }
 }
 
 fn bsp_wdt_feed() {
+    g_wdt_dumped = false;
     mmio_write32(WDT_RST_ADDR, 0x73);
 }
 
@@ -293,6 +303,33 @@ fn bsp_xtensa_fault_print(fault_sp: u32*) {
 // Exported for arch/xtensa/lx106/context.S: Level-1 External Peripheral IRQ Dispatcher
 @used
 fn bsp_xtensa_irq_dispatch(pending_mask: u32) {
+    if (pending_mask & (1 << 8)) != 0 {
+        if !g_wdt_dumped {
+            g_wdt_dumped = true;
+            let epc: u32 = 0;
+            let ps_val: u32 = 0;
+            let tname: char* = "?";
+            raw {
+                extern volatile tcb_t *current_tcb;
+                __asm volatile ("rsr %0, epc1" : "=r"(epc));
+                __asm volatile ("rsr %0, ps" : "=r"(ps_val));
+                if (current_tcb && current_tcb->name) { tname = (char*)current_tcb->name; }
+                uint32_t en;
+                __asm volatile ("rsr %0, intenable" : "=r"(en));
+                en &= ~(1UL << 8);
+                __asm volatile ("wsr %0, intenable\n\trsync" : : "r"(en));
+            }
+            bsp_uart_puts("\n[WDT STAGE0] EPC1=");
+            bsp_uart_puthex(epc);
+            bsp_uart_puts(" PS=");
+            bsp_uart_puthex(ps_val);
+            bsp_uart_puts(" TASK=");
+            bsp_uart_puts(tname);
+            bsp_uart_puts(" TICK=");
+            bsp_uart_putdec(rtos::rtos_get_tick());
+            bsp_uart_puts("\n");
+        }
+    }
     if (pending_mask & (1 << UART0_CPU_IRQ_NUM)) != 0 {
         // Drain UART0 RX FIFO while RXFIFO_CNT (bits 7:0 of UART_STATUS) > 0
         while (mmio_read32(UART0_STATUS_ADDR) & 0xFF) != 0 {
