@@ -82,18 +82,18 @@ Works identically on both **1 MB (8 Mbit)** and **4 MB (32 Mbit)** ESP-01S modul
 
 ---
 
-### Phase 4: Bare-Metal Wi-Fi 4 (`802.11b/g/n`) & `ZenNet` Stack (`make esp8266-wifi`)
+### Phase 4: Bare-Metal Wi-Fi 4 (`802.11b/g/n`) & `ZenNet` Stack (`make esp8266-wifi`) ✅
 **Goal:** Bring up full Wi-Fi STA/AP connectivity and ZenRTOS's native networking stack on the ESP-01S within its 80 KB DRAM budget.
 
-1. **Wi-Fi Blobs & Fetch Script (`scripts/fetch_esp8266_wifi_blobs.sh`)**:
-   - Fetch pinned Espressif ESP8266 Call0 static Wi-Fi/PHY/MAC archives (`libnet80211.a`, `libpp.a`, `libphy.a`, `libmain.a` / `libcore.a`) and ROM linker scripts into gitignored `third_party/esp8266_wifi/`.
-2. **ZenRTOS Wi-Fi OSI Adapter (`bsp/esp8266/wifi_osi.c`, `wifi_libc.c`, `wifi_heap.zc`, `wifi.zc`)**:
-   - Implement the OS shim mapping Espressif Wi-Fi tasks, queues, semaphores, timers, and `ETS_FRC1`/`WDEV` IRQs onto ZenRTOS primitives.
-   - Size the static Wi-Fi heap and task stacks carefully to fit comfortably inside the 80 KB DRAM budget (e.g., trim `SHELL_STACK_WORDS` or share buffers where needed).
-3. **Native ZenRTOS Network Protocols**:
-   - Wire `net/zen_net.zc` (ARP/DHCP/ICMP/UDP/DNS/SNTP), `net/zen_tcp.zc` (TCP/HTTP), `net/zen_mqtt.zc`, `net/zen_ws.zc`, `net/zen_mdns.zc`, and `net/zen_httpd.zc`.
-   - Reuse `bsp/esp32c6/wpa2_crypto.zc` + `wifi_wpa2.zc` (pure Zen-C WPA2-PSK 4-way handshake) and saved `ZenKV` Wi-Fi credentials (`wifi save` / `wifi autoconnect`).
-   - Add `make esp8266-wifi` and `make flash-esp8266-wifi` targets.
+1. **Wi-Fi Blobs & Fetch Script (`scripts/fetch_esp8266_wifi_blobs.sh`)**: ✅
+   - Fetches pinned Espressif `ESP8266_RTOS_SDK` v3.4 Call0 static archives (`libnet80211.a`, `libpp.a`, `libcore.a`, `libphy.a`, `librtc.a`, `libclk.a`, `libhal.a`) and `eagle.rom.addr.v6.ld` into gitignored `third_party/esp8266_wifi/`.
+2. **ZenRTOS Wi-Fi OSI Adapter (`bsp/esp8266/wifi_osi.c`, `wifi_libc.c`, `wifi_heap.zc`, `wifi.zc`, `sdkconfig.h`, `link_wifi.ld`)**: ✅
+   - Maps Espressif Wi-Fi tasks (`stack_depth` in 32-bit words), queues, semaphores, timers, WDEV NMI (`ETS_WDEV_INUM` via dedicated `_NMIExceptionVector` stack in `arch/xtensa/lx106/context.S`), and `FRC1`/GPIO IRQs onto ZenRTOS primitives.
+   - Early `rtc_init()` / `rtc_init_clk()` / `base_gpio_init()` + `register_chipv6_phy()` with `esp_wifi_set_max_tx_power(20)` (+5 dBm PA cap for 3.3 V USB-UART LDO stability) and 32-bit word-aligned `memcpy()` for WDEV key-slot MMIO (`0x3FF21400`) and IRAM.
+   - Custom `ZENH` dynamic heap (`_ebss .. 0x3FFFFF00`, ~35 KB DRAM) fits Wi-Fi MAC + WPA2 + `ZenNet` inside the 80 KB DRAM envelope.
+3. **Pure Zen-C WPA2-PSK & Native `ZenNet` Protocols (`bsp/esp32c6/wifi_wpa2.zc`, `net/zen_net.zc`, `bsp/esp8266/wifi.zc`)**: ✅
+   - Hardware-verified on ESP-01S (`/dev/ttyUSB0`): `wifi scan`, `wifi connect` (4-way EAPOL + PTK `CCMP` + GTK `TKIP`), DHCPv4 bound (`10.0.0.27`), ICMP `ping` (`10.0.0.1` 12 ms, `1.1.1.1` 17 ms), `dns example.com`, and `sntp` UTC sync (`2026-12-05`).
+   - Added `wifi save` / `wifi join` (`ZenKV`), `wifi txpwr`, `net static`, `net dhcp`, `net arp`, and L2/net diagnostics via `make esp8266-wifi` and `make flash-esp8266-wifi`.
 
 ---
 

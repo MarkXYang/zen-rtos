@@ -155,10 +155,6 @@ xtensa_user_exception:
     s32i    a6, a4, 0           /* next_tcb = NULL */
     s32i    a5, a2, 0           /* current_tcb = next_tcb */
     mov     a3, a5
-    /* Clear SW1 if already switched here */
-    movi    a6, (1 << 7)
-    wsr     a6, intclear
-    rsync
 6:
     beqz    a3, 7f
     l32i    a2, a3, 0           /* a2 = incoming current_tcb->sp */
@@ -239,8 +235,15 @@ bsp_xtensa_irq_dispatch:
     .type xtensa_nmi_handler, @function
 xtensa_nmi_handler:
     wsr     a1, excsave2
+    movi    a0, g_nmi_stack
+    bltu    a1, a0, 1f
+    movi    a0, _nmi_stack_top
+    bgeu    a1, a0, 1f
+    j       2f
+1:
     movi    a1, _nmi_stack_top
-    addi    a1, a1, -80
+2:
+    addi    a1, a1, -96
     s32i    a2,  a1, 16
     s32i    a3,  a1, 20
     s32i    a4,  a1, 24
@@ -265,9 +268,33 @@ xtensa_nmi_handler:
     s32i    a0, a1, 4
     rsr     a0, sar
     s32i    a0, a1, 72
+    rsr     a0, epc1
+    s32i    a0, a1, 76
+    rsr     a0, exccause
+    s32i    a0, a1, 80
+    rsr     a0, excvaddr
+    s32i    a0, a1, 84
+    rsr     a0, excsave1
+    s32i    a0, a1, 88
+
+    movi    a0, 0x00000023      /* UM=1, INTLEVEL=3, EXCM=0 */
+    wsr     a0, ps
+    rsync
 
     call0   bsp_wifi_nmi_handler
 
+    movi    a0, 0x00000033      /* UM=1, INTLEVEL=3, EXCM=1 */
+    wsr     a0, ps
+    rsync
+
+    l32i    a0, a1, 88
+    wsr     a0, excsave1
+    l32i    a0, a1, 84
+    wsr     a0, excvaddr
+    l32i    a0, a1, 80
+    wsr     a0, exccause
+    l32i    a0, a1, 76
+    wsr     a0, epc1
     l32i    a0, a1, 72
     wsr     a0, sar
     l32i    a0, a1, 0

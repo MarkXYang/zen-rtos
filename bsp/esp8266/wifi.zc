@@ -20,16 +20,30 @@ extern fn bsp_wifi_get_mac(out_mac: u8*);
 extern fn bsp_wifi_scan(out_aps: void*, max_aps: u16) -> i32;
 extern fn bsp_wifi_connect(ssid: char*, pass: char*) -> i32;
 extern fn bsp_wifi_disconnect() -> i32;
+extern fn bsp_wifi_set_txpwr(pwr: i32) -> i32;
+extern fn bsp_wifi_get_l2_stats(out: u32*);
 
 extern fn zen_net_get_ip() -> u32;
 extern fn zen_net_get_netmask() -> u32;
 extern fn zen_net_get_gateway() -> u32;
 extern fn zen_net_get_dns() -> u32;
 extern fn zen_net_is_up() -> bool;
+extern fn zen_net_link_is_up() -> bool;
+extern fn zen_net_get_dhcp_state() -> u32;
+extern fn zen_net_get_stats(out: u32*);
+extern fn zen_net_dhcp_start();
+extern fn zen_net_set_static(ip: u32, mask: u32, gw: u32, dns: u32);
+extern fn zen_net_arp_probe(ip: u32);
+extern fn zen_net_arp_get_entry(idx: u32, out_ip: u32*, out_mac: u8*, out_age_sec: u32*) -> bool;
 extern fn zen_ip4_parse(s: char*, out_ip: u32*) -> bool;
 extern fn zen_ip4_format(ip: u32, buf: char*, cap: usize);
 extern fn zen_net_ping(dst_ip: u32, seq: u16, timeout_ms: u32, out_rtt_ms: u32*, out_ttl: u8*) -> bool;
 extern fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
+extern fn zen_sntp_sync(server_ip: u32, timeout_ms: u32) -> bool;
+extern fn zen_time_now_utc() -> u32;
+extern fn zen_time_format_utc(epoch: u32, buf: char*, cap: usize);
+extern fn zen_kv_set(key: char*, val: u8*, len: u16) -> i32;
+extern fn zen_kv_get(key: char*, out: u8*, cap: u16) -> i32;
 
 // Compact static buffers (ESP8266 80 KB DRAM friendly)
 let g_scan_buf: u8[8 * 80]; // Up to 8 wifi_ap_record_t entries (80 B each = 640 B)
@@ -60,12 +74,34 @@ fn wifi_cmd_status() {
 }
 
 fn wifi_cmd_net() {
-    bsp_uart_puts("[net] Link   : ");
-    if zen_net_is_up() { bsp_uart_puts("UP\n"); } else { bsp_uart_puts("DOWN\n"); }
+    let dhcp_st: u32 = zen_net_get_dhcp_state();
+    bsp_uart_puts("[net] L2Link : ");
+    if zen_net_link_is_up() { bsp_uart_puts("UP (DHCP="); } else { bsp_uart_puts("DOWN (DHCP="); }
+    if dhcp_st == 0 { bsp_uart_puts("OFF)\n"); }
+    else if dhcp_st == 1 { bsp_uart_puts("SELECTING)\n"); }
+    else if dhcp_st == 2 { bsp_uart_puts("REQUESTING)\n"); }
+    else if dhcp_st == 3 { bsp_uart_puts("BOUND)\n"); }
+    else { bsp_uart_puts("STATIC)\n"); }
     bsp_uart_puts("[net] IP     : "); wifi_print_ip(zen_net_get_ip()); bsp_uart_puts("\n");
     bsp_uart_puts("[net] Mask   : "); wifi_print_ip(zen_net_get_netmask()); bsp_uart_puts("\n");
     bsp_uart_puts("[net] GW     : "); wifi_print_ip(zen_net_get_gateway()); bsp_uart_puts("\n");
     bsp_uart_puts("[net] DNS    : "); wifi_print_ip(zen_net_get_dns()); bsp_uart_puts("\n");
+
+    let ns: u32[11];
+    zen_net_get_stats(&ns[0]);
+    let l2: u32[5];
+    bsp_wifi_get_l2_stats(&l2[0]);
+    bsp_uart_puts("[net] Stats  : rx="); bsp_uart_putdec(ns[0]);
+    bsp_uart_puts(" tx="); bsp_uart_putdec(ns[1]);
+    bsp_uart_puts(" arp="); bsp_uart_putdec(ns[4]); bsp_uart_putc('/'); bsp_uart_putdec(ns[5]);
+    bsp_uart_puts(" udp="); bsp_uart_putdec(ns[8]); bsp_uart_putc('/'); bsp_uart_putdec(ns[9]);
+    bsp_uart_puts(" drop="); bsp_uart_putdec(ns[10]);
+    bsp_uart_puts("\n[net] L2     : tx_ok="); bsp_uart_putdec(l2[0]);
+    bsp_uart_puts(" tx_fail="); bsp_uart_putdec(l2[1]);
+    bsp_uart_puts(" rx="); bsp_uart_putdec(l2[2]);
+    bsp_uart_puts(" rc="); bsp_put_i32((i32)l2[3]);
+    bsp_uart_puts(" ret="); bsp_uart_putdec(l2[4]);
+    bsp_uart_puts("\n");
 }
 
 // Exported hook called by bsp/esp8266/esp8266.zc shell dispatcher
@@ -137,16 +173,138 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             }
             return true;
         }
+        if bsp_starts_with(cmd, "wifi save ") {
+            let ssid: char[33];
+            if bsp_copy_token(&cmd[10], &ssid[0], 33) == 0 {
+                bsp_uart_puts("Usage: wifi save <ssid> [pass]\n");
+                return true;
+            }
+            let pass: char* = bsp_skip_token(&cmd[10]);
+            let slen: u16 = 0;
+            while ssid[slen] != '\0' && slen < (u16)32 { slen = slen + (u16)1; }
+            let plen: u16 = 0;
+            while pass[plen] != '\0' && plen < (u16)64 { plen = plen + (u16)1; }
+            (void)zen_kv_set("wifi_ssid", (u8*)&ssid[0], slen);
+            (void)zen_kv_set("wifi_pass", (u8*)pass, plen);
+            bsp_uart_puts("[wifi] Saved credentials to ZenKV NVS. Run 'wifi join' to connect.\n");
+            return true;
+        }
+        if bsp_starts_with(cmd, "wifi join") {
+            let ssid: char[34];
+            let pass: char[66];
+            let sn: i32 = zen_kv_get("wifi_ssid", (u8*)&ssid[0], (u16)32);
+            if sn <= 0 {
+                bsp_uart_puts("[wifi] No saved SSID in ZenKV. Use 'wifi save <ssid> <pass>'.\n");
+                return true;
+            }
+            ssid[sn] = '\0';
+            let pn: i32 = zen_kv_get("wifi_pass", (u8*)&pass[0], (u16)64);
+            if pn < 0 { pn = 0; }
+            pass[pn] = '\0';
+            bsp_uart_puts("[wifi] Joining saved AP '");
+            bsp_uart_puts(&ssid[0]);
+            bsp_uart_puts("'...\n");
+            let rc: i32 = bsp_wifi_connect(&ssid[0], &pass[0]);
+            if rc != 0 {
+                bsp_uart_puts("[wifi] Join failed (err=");
+                bsp_put_i32(rc);
+                bsp_uart_puts(")\n");
+            }
+            return true;
+        }
+        if bsp_starts_with(cmd, "wifi txpwr ") {
+            let pwr: i32 = 0;
+            let i: u32 = 11;
+            let neg: bool = false;
+            if cmd[i] == '-' { neg = true; i = i + 1; }
+            while cmd[i] >= '0' && cmd[i] <= '9' {
+                pwr = pwr * 10 + ((i32)cmd[i] - (i32)'0');
+                i = i + 1;
+            }
+            if neg { pwr = -pwr; }
+            let rc: i32 = bsp_wifi_set_txpwr(pwr);
+            bsp_uart_puts("[wifi] Max TX power set to ");
+            bsp_put_i32(pwr);
+            bsp_uart_puts(" (rc=");
+            bsp_put_i32(rc);
+            bsp_uart_puts(")\n");
+            return true;
+        }
         if bsp_starts_with(cmd, "wifi disconnect") {
             bsp_wifi_disconnect();
             bsp_uart_puts("[wifi] Disconnected.\n");
             return true;
         }
-        bsp_uart_puts("Usage: wifi [init | status | scan | connect <ssid> [pass] | disconnect]\n");
+        bsp_uart_puts("Usage: wifi [init | status | scan | connect <ssid> [pass] | save <ssid> [pass] | join | disconnect]\n");
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "sntp") && (cmd[4] == '\0' || cmd[4] == ' ') {
+        let ip: u32 = 0;
+        if cmd[4] == ' ' {
+            let host: char[48];
+            if bsp_copy_token(&cmd[5], &host[0], 48) > 0 {
+                if !zen_ip4_parse(&host[0], &ip) {
+                    (void)zen_dns_resolve(&host[0], &ip, 3000);
+                }
+            }
+        }
+        if ip == 0 {
+            // Default: pool.ntp.org -> fallback 216.239.35.0 (time.google.com)
+            if !zen_dns_resolve("pool.ntp.org", &ip, 3000) {
+                ip = (u32)0xD8EF2300;
+            }
+        }
+        if zen_sntp_sync(ip, 3000) {
+            let tbuf: char[32];
+            zen_time_format_utc(zen_time_now_utc(), &tbuf[0], 32);
+            bsp_uart_puts("[sntp] UTC Time: ");
+            bsp_uart_puts(&tbuf[0]);
+            bsp_uart_puts("\n");
+        } else {
+            bsp_uart_puts("[sntp] Sync failed.\n");
+        }
         return true;
     }
 
     if bsp_starts_with(cmd, "net") && (cmd[3] == '\0' || cmd[3] == ' ') {
+        if bsp_starts_with(cmd, "net dhcp") {
+            zen_net_dhcp_start();
+            bsp_uart_puts("[net] Restarted DHCP discovery.\n");
+            return true;
+        }
+        if bsp_starts_with(cmd, "net arp ") {
+            let ip: u32 = 0;
+            if zen_ip4_parse(&cmd[8], &ip) {
+                zen_net_arp_probe(ip);
+                bsp_uart_puts("[net] Sent ARP probe.\n");
+            } else {
+                bsp_uart_puts("Usage: net arp <ip>\n");
+            }
+            return true;
+        }
+        if bsp_starts_with(cmd, "net static ") {
+            let p1: char* = &cmd[11];
+            let ip: u32 = 0;
+            let mask: u32 = 0;
+            let gw: u32 = 0;
+            let dns: u32 = 0;
+            if zen_ip4_parse(p1, &ip) {
+                let p2: char* = bsp_skip_token(p1);
+                let p3: char* = bsp_skip_token(p2);
+                let p4: char* = bsp_skip_token(p3);
+                if zen_ip4_parse(p2, &mask) && zen_ip4_parse(p3, &gw) {
+                    if !zen_ip4_parse(p4, &dns) { dns = gw; }
+                    zen_net_set_static(ip, mask, gw, dns);
+                    bsp_uart_puts("[net] Static IP set: ");
+                    wifi_print_ip(ip);
+                    bsp_uart_puts("\n");
+                    return true;
+                }
+            }
+            bsp_uart_puts("Usage: net static <ip> <mask> <gw> [dns]\n");
+            return true;
+        }
         wifi_cmd_net();
         return true;
     }

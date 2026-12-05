@@ -17,6 +17,7 @@
 #include "zen_net.h"
 
 extern void     bsp_uart_puts(const char *s);
+extern int      vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap);
 extern int      snprintf(char *buf, size_t cap, const char *fmt, ...);
 extern void    *wifi_heap_malloc(size_t size);
 extern void    *wifi_heap_calloc(size_t nmemb, size_t size);
@@ -40,8 +41,56 @@ extern esp_err_t esp_wifi_internal_reg_rxcb(wifi_interface_t ifx,
                                             esp_err_t (*fn)(void *buffer, uint16_t len, void *eb));
 extern void     esp_wifi_internal_free_rx_buffer(void *buffer);
 extern esp_err_t esp_wifi_register_wpa_cb_internal(void *cb);
+extern bool     esp_wifi_sta_prof_is_wpa2_internal(void);
+extern int      esp_wifi_register_tx_cb_internal(void *fn, uint8_t id);
+
 static uint32_t s_wpa_funcs[32];
-static int wpa_dummy_cb(void) { return 0; }
+static volatile uint32_t g_nmi_count = 0;
+
+static int wpa_parse_ie_esp8266(const uint8_t *wpa_ie, size_t wpa_ie_len, void *out_esp8266_ie32) {
+    if (!out_esp8266_ie32) return -1;
+    wifi_wpa_ie_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    int rc = wifi_wpa2_parse_wpa_ie(wpa_ie, wpa_ie_len, &tmp);
+    // ESP8266_RTOS_SDK v3.4 wifi_wpa_ie_t is 32 bytes (8 x 32-bit fields, no rsnxe_capa)
+    memcpy(out_esp8266_ie32, &tmp, 32U);
+    return rc;
+}
+
+extern int      base_gpio_init(void);
+
+// Pure Zen-C WPA2-PSK bridge wrappers (bsp/esp32c6/wifi_wpa2.zc)
+bool esp_wifi_sta_prof_is_rsn_internal(void) {
+    return esp_wifi_sta_prof_is_wpa2_internal();
+}
+
+typedef void (*zen_eapol_txdone_fn)(uint8_t *eapol_payload, size_t len, bool tx_failure);
+static zen_eapol_txdone_fn s_zen_eapol_txcb = NULL;
+static uint8_t             s_last_eapol_body[160];
+static uint16_t            s_last_eapol_len = 0;
+
+static void esp8266_eapol_txcb_shim(void *eb) {
+    (void)eb;
+    if (s_zen_eapol_txcb && s_last_eapol_len >= 99U) {
+        s_zen_eapol_txcb(s_last_eapol_body, (size_t)s_last_eapol_len, false);
+    }
+}
+
+int esp_wifi_register_eapol_txdonecb_internal(void *cb) {
+    s_zen_eapol_txcb = (zen_eapol_txdone_fn)cb;
+    return esp_wifi_register_tx_cb_internal(cb ? (void *)esp8266_eapol_txcb_shim : NULL, 3U); // WIFI_TXCB_EAPOL_ID = 3
+}
+
+int esp_wifi_sta_connect_internal(uint8_t *bssid) {
+    (void)bssid;
+    return 0;
+}
+
+void bsp_wifi_get_mac(uint8_t out_mac[6]);
+
+void wifi_drv_read_mac(uint8_t mac_out[6]) {
+    bsp_wifi_get_mac(mac_out);
+}
 
 esp_event_base_t const WIFI_EVENT = "WIFI_EVENT";
 const size_t _g_esp_wifi_ppt_task_stk_size = CONFIG_WIFI_PPT_TASKSTACK_SIZE;
@@ -60,6 +109,7 @@ extern void  get_data_from_rtc(uint8_t *cal_data);
 extern uint32_t *phy_rx_gain_dc_table;
 
 static uint32_t s_rx_gain_dc_table[125];
+static uint8_t  s_phy_init_data[256];
 static uint32_t s_crit_flags = 0;
 static uint32_t s_crit_depth = 0;
 
@@ -78,11 +128,36 @@ void vPortExitCritical(void) {
     }
 }
 
-__attribute__((section(".iram0.text")))
-void vPortETSIntrLock(void) { vPortEnterCritical(); }
+extern uint8_t  NMIIrqIsOn;
+extern uint32_t WDEV_INTEREST_EVENT;
+
+#define NMI_INT_ENABLE_REG   (*(volatile uint32_t *)0x3FF00000UL)
+#define INT_ENA_WDEV_REG     (*(volatile uint32_t *)0x3FF20C18UL)
+#define WDEV_TSF0_REACH_INT  (1UL << 27)
 
 __attribute__((section(".iram0.text")))
-void vPortETSIntrUnlock(void) { vPortExitCritical(); }
+void vPortETSIntrLock(void) {
+    if (NMIIrqIsOn == 0) {
+        uint32_t regval = NMI_INT_ENABLE_REG;
+        vPortEnterCritical();
+        NMI_INT_ENABLE_REG = 0;
+        do {
+            INT_ENA_WDEV_REG = WDEV_TSF0_REACH_INT;
+        } while (INT_ENA_WDEV_REG != WDEV_TSF0_REACH_INT);
+        NMI_INT_ENABLE_REG = regval;
+    }
+}
+
+__attribute__((section(".iram0.text")))
+void vPortETSIntrUnlock(void) {
+    if (NMIIrqIsOn == 0) {
+        uint32_t regval = NMI_INT_ENABLE_REG;
+        NMI_INT_ENABLE_REG = 0;
+        INT_ENA_WDEV_REG = WDEV_INTEREST_EVENT;
+        NMI_INT_ENABLE_REG = regval;
+        vPortExitCritical();
+    }
+}
 
 extern int   MacIsrSigPostDefHdl(void);
 static volatile uint32_t g_wifi_soft_pending = 0;
@@ -116,7 +191,18 @@ int64_t esp_timer_get_time(void) {
 }
 
 uint32_t esp_log_early_timestamp(void) { return rtos_get_tick(); }
-void esp_log_write(int level, const char *tag, const char *fmt, ...) { (void)level; (void)tag; (void)fmt; }
+void esp_log_write(int level, const char *tag, const char *fmt, ...) {
+    (void)tag;
+    if (level > 3 || !fmt) return;
+    char buf[160];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    bsp_uart_puts(buf);
+    size_t l = strlen(buf);
+    if (l == 0 || buf[l - 1] != '\n') bsp_uart_puts("\n");
+}
 void esp_sleep_lock(void) {}
 void esp_sleep_unlock(void) {}
 void pp_soft_wdt_stop(void) {}
@@ -174,30 +260,29 @@ __attribute__((weak)) void zen_tcp_tick(uint32_t now_ms) { (void)now_ms; }
 void esp_phy_load_cal_and_init(phy_rf_module_t module) {
     (void)module;
     esp_phy_calibration_data_t *cal_data = (esp_phy_calibration_data_t *)wifi_heap_calloc(1, sizeof(esp_phy_calibration_data_t));
-    uint8_t *local_init = (uint8_t *)wifi_heap_calloc(1, 256);
-    if (!cal_data || !local_init) {
-        if (cal_data) wifi_heap_free(cal_data);
-        if (local_init) wifi_heap_free(local_init);
+    if (!cal_data) {
         return;
     }
-    // Wait for UART0 TX FIFO to drain before rtc_init_clk touches PLL
+    // Wait for UART0 TX FIFO to drain before register_chipv6_phy touches PLL
     while (((*(volatile uint32_t *)0x6000001CUL >> 16) & 0xFFU) != 0U) {}
-    memcpy(local_init, phy_init_data.params, 128);
-    (void)rtc_init();
-    rtc_init_clk(local_init);
-    memcpy(local_init, phy_init_data.params, 128);
-    phy_rx_gain_dc_table = cal_data->rx_gain_dc_table;
+    memset(s_phy_init_data, 0, sizeof(s_phy_init_data));
+    memcpy(s_phy_init_data, phy_init_data.params, 128);
+    phy_rx_gain_dc_table = s_rx_gain_dc_table;
     phy_afterwake_set_rfoption(1);
     phy_set_powerup_option(3);
-    int phy_rc = register_chipv6_phy(local_init);
+    int phy_rc = register_chipv6_phy(s_phy_init_data);
     phy_disable_agc();
     get_data_from_rtc((uint8_t *)cal_data);
     memcpy(s_rx_gain_dc_table, cal_data->rx_gain_dc_table, sizeof(s_rx_gain_dc_table));
     phy_rx_gain_dc_table = s_rx_gain_dc_table;
-    wifi_heap_free(local_init);
     wifi_heap_free(cal_data);
     // Re-lock UART0 divider for 80 MHz APB -> 115200 baud
     *(volatile uint32_t *)0x60000014UL = (80000000UL + 57600UL) / 115200UL;
+    if (phy_rc != 0) {
+        char pbuf[48];
+        snprintf(pbuf, sizeof(pbuf), "[phy] register_chipv6_phy rc=%d\n", phy_rc);
+        bsp_uart_puts(pbuf);
+    }
 }
 
 #define EP_OFFSET           36
@@ -292,12 +377,13 @@ typedef struct {
 static osi_irq_entry_t s_irq_table[16];
 
 extern void     wDev_ProcessFiq(void);
-static volatile uint32_t g_nmi_count = 0;
 
 __attribute__((section(".iram0.text")))
 void bsp_wifi_nmi_handler(void) {
     g_nmi_count++;
+    NMIIrqIsOn = 1;
     wDev_ProcessFiq();
+    NMIIrqIsOn = 0;
 }
 
 __attribute__((section(".iram0.text")))
@@ -357,9 +443,11 @@ typedef struct {
 } osi_task_t;
 
 void *__wifi_task_create(void *task_func, const char *name, uint32_t stack_depth, void *param, uint32_t prio) {
-    uint32_t words = (stack_depth + 3U) / 4U;
-    if (words < 256U) words = 256U;
-    if (words > 768U) words = 768U; // Keep within ESP8266 80 KB DRAM budget
+    // In ESP8266_RTOS_SDK v3.4, stack_depth is already in 32-bit StackType_t words (e.g. 512 = 2048 B).
+    // Give ppT at least 1024 words (4 KB) so PBKDF2-SHA1 + WPA2 + libnet80211 have ample stack headroom.
+    uint32_t words = stack_depth;
+    if (words < 1024U) words = 1024U;
+    if (words > 1536U) words = 1536U;
     uint32_t *stk = (uint32_t *)wifi_heap_malloc(words * 4U);
     osi_task_t *wrap = (osi_task_t *)wifi_heap_malloc(sizeof(osi_task_t));
     if (!stk || !wrap) {
@@ -602,6 +690,11 @@ static volatile int32_t  g_wifi_state = 0; // 0=UNINIT, 1=IDLE, 2=SCANNING, 3=CO
 static volatile bool     g_scan_done  = false;
 static char              g_wifi_ssid[33];
 static rtos_timer_t      s_net_tick_timer;
+static volatile uint32_t s_l2_tx_ok   = 0;
+static volatile uint32_t s_l2_tx_fail = 0;
+static volatile uint32_t s_l2_rx_cnt  = 0;
+static volatile int32_t  s_l2_last_rc = 0;
+static volatile uint32_t s_l2_last_ret = 0;
 
 static void wifi_net_tick_cb(void *arg) {
     (void)arg;
@@ -630,13 +723,16 @@ esp_err_t esp_event_send(system_event_t *event) {
         g_wifi_state = 4;
         bsp_uart_puts("[wifi] Connected to AP!\n");
         zen_net_set_link(true);
-        zen_net_dhcp_start();
         break;
-    case SYSTEM_EVENT_STA_DISCONNECTED:
+    case SYSTEM_EVENT_STA_DISCONNECTED: {
         g_wifi_state = 1;
-        bsp_uart_puts("[wifi] Disconnected from AP.\n");
+        char dbuf[64];
+        snprintf(dbuf, sizeof(dbuf), "[wifi] Disconnected from AP (reason=%u).\n",
+                 (unsigned)event->event_info[39]);
+        bsp_uart_puts(dbuf);
         zen_net_set_link(false);
         break;
+    }
     default:
         break;
     }
@@ -652,31 +748,47 @@ esp_err_t esp_event_post(esp_event_base_t base, int32_t id, void *data, size_t s
 }
 
 static esp_err_t wifi_sta_rx_cb(void *buffer, uint16_t len, void *eb) {
+    s_l2_rx_cnt++;
     if (buffer && len >= 14U) {
         zen_net_rx_frame((const uint8_t *)buffer, len);
     }
-    if (eb) esp_wifi_internal_free_rx_buffer(eb);
+    if (eb) {
+        esp_wifi_internal_free_rx_buffer(eb);
+    } else if (buffer) {
+        wifi_heap_free(buffer);
+    }
     return ESP_OK;
 }
 
 static int wifi_tx_done_cb(esp_aio_t *aio) {
-    if (aio && aio->arg) {
-        wifi_heap_free(aio->arg);
+    if (aio) {
+        s_l2_last_ret = (uint32_t)aio->ret;
+        if (aio->arg) {
+            wifi_heap_free(aio->arg);
+        }
     }
     return ESP_OK;
 }
 
-// ZenNet L2 TX hook
-int32_t bsp_wifi_tx_frame(const uint8_t *frame, uint16_t len) {
-    if (!frame || len == 0 || g_wifi_state != 4) return -1;
+// Low-level L2 TX used by both ZenNet and WPA2 EAPOL 4-way handshake
+int esp_wifi_internal_tx(wifi_interface_t ifx, void *buffer, uint16_t len) {
+    if (!buffer || len == 0 || g_wifi_state < 1) return -1;
+    const uint8_t *u8buf = (const uint8_t *)buffer;
+    if (len >= 18U && u8buf[12] == 0x88U && u8buf[13] == 0x8EU) {
+        uint16_t elen = (uint16_t)(len - 14U);
+        if (elen <= sizeof(s_last_eapol_body)) {
+            memcpy(s_last_eapol_body, u8buf + 14U, elen);
+            s_last_eapol_len = elen;
+        }
+    }
     uint8_t *raw = (uint8_t *)wifi_heap_malloc(len + EP_OFFSET);
     if (!raw) return -2;
     uint8_t *payload = raw + EP_OFFSET;
-    memcpy(payload, frame, len);
+    memcpy(payload, buffer, len);
     esp_aio_t aio;
     aio.arg  = (char *)raw;
     aio.cb   = wifi_tx_done_cb;
-    aio.fd   = WIFI_IF_STA;
+    aio.fd   = (wifi_interface_t)ifx;
     aio.pbuf = (char *)payload;
     aio.len  = len;
     aio.ret  = 0;
@@ -688,9 +800,42 @@ int32_t bsp_wifi_tx_frame(const uint8_t *frame, uint16_t len) {
     return 0;
 }
 
+// ZenNet L2 TX hook
+int32_t bsp_wifi_tx_frame(const uint8_t *frame, uint16_t len) {
+    if (g_wifi_state != 4) return -1;
+    int rc = esp_wifi_internal_tx((int)WIFI_IF_STA, (void *)frame, len);
+    s_l2_last_rc = (int32_t)rc;
+    if (rc == 0) {
+        s_l2_tx_ok++;
+    } else {
+        s_l2_tx_fail++;
+    }
+    return (int32_t)rc;
+}
+
+void bsp_wifi_get_l2_stats(uint32_t out[5]) {
+    if (!out) return;
+    out[0] = s_l2_tx_ok;
+    out[1] = s_l2_tx_fail;
+    out[2] = s_l2_rx_cnt;
+    out[3] = (uint32_t)s_l2_last_rc;
+    out[4] = s_l2_last_ret;
+}
+
 // Public BSP Wi-Fi API called by bsp/esp8266/wifi.zc
 int32_t bsp_wifi_init(void) {
     if (g_wifi_state >= 1) return 0;
+
+    // Match ESP8266_RTOS_SDK v3.4 startup.c order: esp_phy_init_clk() + base_gpio_init() BEFORE esp_wifi_init()
+    {
+        while (((*(volatile uint32_t *)0x6000001CUL >> 16) & 0xFFU) != 0U) {}
+        memset(s_phy_init_data, 0, sizeof(s_phy_init_data));
+        memcpy(s_phy_init_data, phy_init_data.params, 128);
+        (void)rtc_init();
+        rtc_init_clk(s_phy_init_data);
+        *(volatile uint32_t *)0x60000014UL = (80000000UL + 57600UL) / 115200UL;
+        (void)base_gpio_init();
+    }
 
     mac_init();
     esp_wifi_set_rx_pbuf_mem_type(WIFI_RX_PBUF_DRAM);
@@ -699,11 +844,20 @@ int32_t bsp_wifi_init(void) {
     cfg.nvs_enable = 0;
     esp_err_t err = esp_wifi_init_internal(&cfg);
     if (err != ESP_OK) return (int32_t)err;
+    (void)esp_wifi_internal_set_log_level((wifi_log_level_t)2);
+    (void)esp_wifi_internal_set_log_mod(0xFFFFFFFFU);
 
-    // Register safe wpa_funcs table so scan_parse_beacon & STA state machine never jump to NULL
+    // Register pure Zen-C WPA2-PSK supplicant callbacks (ESP8266 v3.4 struct wpa_funcs layout)
     for (uint32_t i = 0; i < 32U; i++) {
-        s_wpa_funcs[i] = (uint32_t)(uintptr_t)wpa_dummy_cb;
+        s_wpa_funcs[i] = 0U;
     }
+    s_wpa_funcs[0]  = (uint32_t)(uintptr_t)wifi_wpa2_sta_init;
+    s_wpa_funcs[1]  = (uint32_t)(uintptr_t)wifi_wpa2_sta_deinit;
+    s_wpa_funcs[2]  = (uint32_t)(uintptr_t)wifi_wpa2_sta_connect;
+    s_wpa_funcs[3]  = (uint32_t)(uintptr_t)wifi_wpa2_sta_disconnected;
+    s_wpa_funcs[4]  = (uint32_t)(uintptr_t)wifi_wpa2_sta_rx_eapol;
+    s_wpa_funcs[5]  = (uint32_t)(uintptr_t)wifi_wpa2_sta_in_4way;
+    s_wpa_funcs[13] = (uint32_t)(uintptr_t)wpa_parse_ie_esp8266;
     (void)esp_wifi_register_wpa_cb_internal(s_wpa_funcs);
 
     err = esp_wifi_set_mode(WIFI_MODE_STA);
@@ -711,6 +865,10 @@ int32_t bsp_wifi_init(void) {
 
     err = esp_wifi_start();
     if (err != ESP_OK) return (int32_t)err;
+
+    // Limit peak PA burst current (~80 mA vs ~370 mA at +20.5 dBm) for USB-UART SOT-23 3.3V LDO adapters
+    (void)esp_wifi_set_max_tx_power(20);
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
 
     (void)esp_wifi_internal_reg_rxcb(WIFI_IF_STA, wifi_sta_rx_cb);
 
@@ -757,8 +915,15 @@ int32_t bsp_wifi_connect(const char *ssid, const char *pass) {
     if (!ssid || ssid[0] == '\0') return -1;
     if (bsp_wifi_init() != 0) return -2;
 
+    if (g_wifi_state == 3 || g_wifi_state == 4) {
+        (void)esp_wifi_disconnect();
+        wifi_wpa2_reset();
+        rtos_delay(30U);
+    }
+
     wifi_config_t wcfg;
     memset(&wcfg, 0, sizeof(wcfg));
+    wcfg.sta.threshold.authmode = (pass && pass[0]) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     strncpy((char *)wcfg.sta.ssid, ssid, sizeof(wcfg.sta.ssid) - 1);
     if (pass && pass[0] != '\0') {
         strncpy((char *)wcfg.sta.password, pass, sizeof(wcfg.sta.password) - 1);
@@ -776,4 +941,9 @@ int32_t bsp_wifi_disconnect(void) {
     if (g_wifi_state < 1) return 0;
     g_wifi_state = 1;
     return (int32_t)esp_wifi_disconnect();
+}
+
+int32_t bsp_wifi_set_txpwr(int32_t pwr) {
+    if (bsp_wifi_init() != 0) return -1;
+    return (int32_t)esp_wifi_set_max_tx_power((int8_t)pwr);
 }

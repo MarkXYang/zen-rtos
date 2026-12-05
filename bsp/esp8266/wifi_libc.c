@@ -35,20 +35,67 @@ size_t heap_caps_get_dram_free_size(void)               { return (size_t)wifi_he
 uint32_t esp_get_free_heap_size(void)                   { return wifi_heap_free_bytes(); }
 uint32_t esp_get_minimum_free_heap_size(void)           { return wifi_heap_free_bytes(); }
 
+static inline void write_byte_safe(uint8_t *d, uint8_t v) {
+    uintptr_t addr = (uintptr_t)d;
+    if (addr < 0x3FFE8000U || addr >= 0x40000000U) {
+        volatile uint32_t *w = (volatile uint32_t *)(addr & ~(uintptr_t)3U);
+        uint32_t sh = (uint32_t)(addr & 3U) * 8U;
+        *w = (*w & ~(0xFFU << sh)) | ((uint32_t)v << sh);
+    } else {
+        *d = v;
+    }
+}
+
+static inline uint8_t read_byte_safe(const uint8_t *s) {
+    uintptr_t addr = (uintptr_t)s;
+    if (addr < 0x3FFE8000U || addr >= 0x40000000U) {
+        const volatile uint32_t *w = (const volatile uint32_t *)(addr & ~(uintptr_t)3U);
+        uint32_t sh = (uint32_t)(addr & 3U) * 8U;
+        return (uint8_t)((*w >> sh) & 0xFFU);
+    }
+    return *s;
+}
+
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    if ((((uintptr_t)d | (uintptr_t)s) & 3U) == 0U) {
+    while (n > 0U && (((uintptr_t)d & 3U) != 0U)) {
+        write_byte_safe(d++, read_byte_safe(s++));
+        n--;
+    }
+    if (n >= 4U) {
         volatile uint32_t *dw = (volatile uint32_t *)d;
-        const uint32_t *sw = (const uint32_t *)s;
-        while (n >= 4U) {
-            *dw++ = *sw++;
-            n -= 4U;
+        if (((uintptr_t)s & 3U) == 0U) {
+            const uint32_t *sw = (const uint32_t *)s;
+            while (n >= 4U) {
+                *dw++ = *sw++;
+                n -= 4U;
+            }
+            s = (const uint8_t *)sw;
+        } else if ((uintptr_t)s >= 0x40000000U || (uintptr_t)s < 0x3FFE8000U) {
+            while (n >= 4U) {
+                uint32_t w = (uint32_t)read_byte_safe(s) |
+                             ((uint32_t)read_byte_safe(s + 1) << 8) |
+                             ((uint32_t)read_byte_safe(s + 2) << 16) |
+                             ((uint32_t)read_byte_safe(s + 3) << 24);
+                *dw++ = w;
+                s += 4;
+                n -= 4U;
+            }
+        } else {
+            while (n >= 4U) {
+                uint32_t w = (uint32_t)s[0] | ((uint32_t)s[1] << 8) |
+                             ((uint32_t)s[2] << 16) | ((uint32_t)s[3] << 24);
+                *dw++ = w;
+                s += 4;
+                n -= 4U;
+            }
         }
         d = (uint8_t *)dw;
-        s = (const uint8_t *)sw;
     }
-    while (n--) *d++ = *s++;
+    while (n--) {
+        write_byte_safe(d++, read_byte_safe(s++));
+    }
     return dst;
 }
 
@@ -226,8 +273,28 @@ int sprintf(char *buf, const char *fmt, ...) {
     return r;
 }
 
-int ets_printf(const char *fmt, ...) { (void)fmt; return 0; }
-int printf(const char *fmt, ...)     { (void)fmt; return 0; }
+extern void bsp_uart_puts(const char *s);
+
+int ets_printf(const char *fmt, ...) {
+    if (!fmt) return 0;
+    char buf[160];
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    bsp_uart_puts(buf);
+    return r;
+}
+int printf(const char *fmt, ...) {
+    if (!fmt) return 0;
+    char buf[160];
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    bsp_uart_puts(buf);
+    return r;
+}
 int puts(const char *s)              { bsp_uart_puts(s); bsp_uart_puts("\n"); return 0; }
 int putchar(int c)                   { char s[2] = { (char)c, '\0' }; bsp_uart_puts(s); return c; }
 void abort(void)                     { bsp_uart_puts("[ESP8266] abort()!\n"); while (1) { __asm__ volatile ("waiti 0"); } }

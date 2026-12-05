@@ -162,7 +162,17 @@ fn wpa2_put_mac(mac: u8*) {
 fn fill_random_bytes(buf: u8*, len: usize) {
     let i: usize = 0;
     while i < len {
-        buf[i] = (u8)(wpa2_mmio_read32(LP_WDEV_RNG_DATA_ADDR) & 0xFF);
+        let r: u32 = 0;
+        raw {
+#if defined(RTOS_ARCH_XTENSA_LX106)
+            r = *(volatile uint32_t *)0x3FF20E44UL;
+#elif defined(RTOS_ARCH_XTENSA_LX6)
+            r = *(volatile uint32_t *)0x3FF75144UL;
+#else
+            r = *(volatile uint32_t *)0x600B2800UL;
+#endif
+        }
+        buf[i] = (u8)(r & 0xFF);
         i = i + 1;
     }
 }
@@ -348,9 +358,17 @@ fn install_gtk_now(gtk: u8*, gtk_len: usize, key_idx: u8, rsc: u8*) -> i32 {
     mem_copy(&key_buf[0], gtk, gtk_len);
 
     let bcast: u8[6] = [ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF ];
-    return esp_wifi_set_sta_key_internal(alg, &bcast[0], (i32)key_idx, 0,
+    let gtk_addr: u8* = &bcast[0];
+    let gtk_flag: u32 = KEY_FLAG_GROUP | KEY_FLAG_RX;
+    raw {
+#if defined(RTOS_ARCH_XTENSA_LX106)
+        gtk_addr = &s_ap_bssid[0];
+        gtk_flag = (uint32_t)key_idx;
+#endif
+    }
+    return esp_wifi_set_sta_key_internal(alg, gtk_addr, (i32)key_idx, 0,
                                          &seq[0], 6, &key_buf[0], gtk_len,
-                                         KEY_FLAG_GROUP | KEY_FLAG_RX);
+                                         gtk_flag);
 }
 
 fn wifi_wpa2_eapol_txcb(eapol_payload: u8*, len: usize, tx_failure: bool) {
@@ -382,9 +400,15 @@ fn wifi_wpa2_eapol_txcb(eapol_payload: u8*, len: usize, tx_failure: bool) {
     if s_pending_ptk_install && !s_ptk_installed {
         let zero_seq: u8[8];
         mem_zero(&zero_seq[0], 8);
+        let ptk_flag: u32 = KEY_FLAG_PAIRWISE | KEY_FLAG_RX | KEY_FLAG_TX;
+        raw {
+#if defined(RTOS_ARCH_XTENSA_LX106)
+            ptk_flag = 5U; // ESP8266 ppInstallKey pairwise key_entry_valid = 5
+#endif
+        }
         ptk_rc = esp_wifi_set_sta_key_internal(WIFI_WPA_ALG_CCMP, &s_ap_bssid[0], 0, 1,
                                                &zero_seq[0], 6, &s_ptk[32], 16,
-                                               KEY_FLAG_PAIRWISE | KEY_FLAG_RX | KEY_FLAG_TX);
+                                               ptk_flag);
         s_ptk_installed = true;
     }
 
@@ -425,6 +449,17 @@ fn wifi_wpa2_sta_deinit() -> bool {
     let _rc: i32 = esp_wifi_register_eapol_txdonecb_internal((void*)0);
     wifi_wpa2_reset();
     return true;
+}
+
+fn clear_appie(_ie_type: u8) {
+    raw {
+#if defined(RTOS_ARCH_XTENSA_LX106)
+        extern int esp_wifi_unset_appie_internal(uint8_t ie_type);
+        (void)esp_wifi_unset_appie_internal(_ie_type);
+#else
+        (void)esp_wifi_set_appie_internal(_ie_type, (uint8_t *)0, 0, 0);
+#endif
+    }
 }
 
 @used
@@ -497,14 +532,14 @@ fn wifi_wpa2_sta_connect(bssid: u8*) -> i32 {
             s_assoc_ie[11] = grp_suite;
             s_assoc_ie[17] = pw_suite;
             s_assoc_ie_len = (u16)24;
-            let _r1: i32 = esp_wifi_set_appie_internal(WIFI_APPIE_RSN, (u8*)0, (u16)0, (u8)0);
+            clear_appie(WIFI_APPIE_RSN);
             let _r2: i32 = esp_wifi_set_appie_internal(WIFI_APPIE_WPA, &s_assoc_ie[0], s_assoc_ie_len, (u8)0);
         } else {
             mem_copy(&s_assoc_ie[0], &s_rsn_ie_tmpl[0], 22);
             s_assoc_ie[7]  = grp_suite;
             s_assoc_ie[13] = pw_suite;
             s_assoc_ie_len = (u16)22;
-            let _r1: i32 = esp_wifi_set_appie_internal(WIFI_APPIE_WPA, (u8*)0, (u16)0, (u8)0);
+            clear_appie(WIFI_APPIE_WPA);
             let _r2: i32 = esp_wifi_set_appie_internal(WIFI_APPIE_RSN, &s_assoc_ie[0], s_assoc_ie_len, (u8)0);
         }
     } else {
@@ -512,8 +547,8 @@ fn wifi_wpa2_sta_connect(bssid: u8*) -> i32 {
         wpa2_put_mac(bssid);
         bsp_uart_puts(" (OPEN)...\n");
         s_assoc_ie_len = (u16)0;
-        let _r1: i32 = esp_wifi_set_appie_internal(WIFI_APPIE_WPA, (u8*)0, (u16)0, (u8)0);
-        let _r2: i32 = esp_wifi_set_appie_internal(WIFI_APPIE_RSN, (u8*)0, (u16)0, (u8)0);
+        clear_appie(WIFI_APPIE_WPA);
+        clear_appie(WIFI_APPIE_RSN);
     }
 
     return esp_wifi_sta_connect_internal(bssid);
