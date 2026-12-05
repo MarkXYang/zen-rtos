@@ -7,6 +7,7 @@ import "rtos.h" as rtos;
 extern fn bsp_uart_puts(s: char*);
 extern fn bsp_uart_putc(c: char);
 extern fn bsp_uart_putdec(val: u32);
+extern fn bsp_uart_puthex(val: u32);
 extern fn bsp_starts_with(s: char*, prefix: char*) -> bool;
 extern fn bsp_copy_token(s: char*, dst: char*, cap: u32) -> u32;
 extern fn bsp_skip_token(s: char*) -> char*;
@@ -14,6 +15,8 @@ extern fn bsp_put_i32(v: i32);
 extern fn bsp_put_hex_bytes(buf: u8*, len: u32);
 
 extern fn wifi_heap_free_bytes() -> u32;
+extern fn wifi_heap_oom_count() -> u32;
+extern fn bsp_wifi_get_lock_stats(out: u32*);
 extern fn bsp_wifi_init() -> i32;
 extern fn bsp_wifi_get_state() -> i32;
 extern fn bsp_wifi_get_mac(out_mac: u8*);
@@ -114,7 +117,29 @@ fn wifi_cmd_status() {
     bsp_put_hex_bytes(&mac[0], 6);
     bsp_uart_puts("\n[wifi] Heap  : ");
     bsp_uart_putdec(wifi_heap_free_bytes());
-    bsp_uart_puts(" B free\n");
+    bsp_uart_puts(" B free (oom=");
+    bsp_uart_putdec(wifi_heap_oom_count());
+    bsp_uart_puts(")\n");
+
+    let ls: u32[8];
+    bsp_wifi_get_lock_stats(&ls[0]);
+    bsp_uart_puts("[wifi] Locks : depth=");
+    bsp_uart_putdec(ls[0]);
+    bsp_uart_puts(" max=");
+    bsp_uart_putdec(ls[1]);
+    bsp_uart_puts(" max_us=");
+    bsp_uart_putdec(ls[2]);
+    bsp_uart_puts(" uf=");
+    bsp_uart_putdec(ls[3]);
+    bsp_uart_puts(" spin=");
+    bsp_uart_putdec(ls[4]);
+    bsp_uart_puts(" to=");
+    bsp_uart_putdec(ls[5]);
+    bsp_uart_puts(" nmi_crit=");
+    bsp_uart_putdec(ls[6]);
+    bsp_uart_puts(" ra=");
+    bsp_uart_puthex(ls[7]);
+    bsp_uart_puts("\n");
 }
 
 fn wifi_cmd_net() {

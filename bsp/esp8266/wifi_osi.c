@@ -112,19 +112,46 @@ static uint32_t s_rx_gain_dc_table[125];
 static uint8_t  s_phy_init_data[256];
 static uint32_t s_crit_flags = 0;
 static uint32_t s_crit_depth = 0;
+static uint32_t s_crit_start_cc = 0;
+static uint32_t s_crit_max_cyc = 0;
+static uint32_t s_crit_max_ra = 0;
+static uint32_t s_crit_max_depth = 0;
+static uint32_t s_crit_underflow = 0;
+static uint32_t s_wdev_spin_max = 0;
+static uint32_t s_wdev_spin_to = 0;
+static volatile uint32_t s_nmi_in_crit = 0;
+
+static inline uint32_t osi_read_ccount(void) {
+    uint32_t c;
+    __asm__ volatile ("rsr %0, ccount" : "=r"(c));
+    return c;
+}
 
 __attribute__((section(".iram0.text")))
 void vPortEnterCritical(void) {
     uint32_t f = rtos_irq_save();
-    if (s_crit_depth == 0) s_crit_flags = f;
+    if (s_crit_depth == 0) {
+        s_crit_flags = f;
+        s_crit_start_cc = osi_read_ccount();
+    }
     s_crit_depth++;
+    if (s_crit_depth > s_crit_max_depth) s_crit_max_depth = s_crit_depth;
 }
 
 __attribute__((section(".iram0.text")))
 void vPortExitCritical(void) {
     if (s_crit_depth > 0) {
         s_crit_depth--;
-        if (s_crit_depth == 0) rtos_irq_restore(s_crit_flags);
+        if (s_crit_depth == 0) {
+            uint32_t cyc = osi_read_ccount() - s_crit_start_cc;
+            if (cyc > s_crit_max_cyc) {
+                s_crit_max_cyc = cyc;
+                s_crit_max_ra = (uint32_t)(uintptr_t)__builtin_return_address(0);
+            }
+            rtos_irq_restore(s_crit_flags);
+        }
+    } else {
+        s_crit_underflow++;
     }
 }
 
@@ -142,9 +169,13 @@ void vPortETSIntrLock(void) {
         if (s_crit_depth == 1) {
             uint32_t regval = NMI_INT_ENABLE_REG;
             NMI_INT_ENABLE_REG = 0;
+            uint32_t spins = 0;
             do {
                 INT_ENA_WDEV_REG = WDEV_TSF0_REACH_INT;
-            } while (INT_ENA_WDEV_REG != WDEV_TSF0_REACH_INT);
+                spins++;
+            } while (INT_ENA_WDEV_REG != WDEV_TSF0_REACH_INT && spins < 1024U);
+            if (spins > s_wdev_spin_max) s_wdev_spin_max = spins;
+            if (spins >= 1024U) s_wdev_spin_to++;
             NMI_INT_ENABLE_REG = regval;
         }
     }
@@ -161,6 +192,19 @@ void vPortETSIntrUnlock(void) {
         }
         vPortExitCritical();
     }
+}
+
+void bsp_wifi_get_lock_stats(uint32_t out[8]) {
+    if (!out) return;
+    uint32_t div = g_esp_ticks_per_us ? g_esp_ticks_per_us : 80U;
+    out[0] = s_crit_depth;
+    out[1] = s_crit_max_depth;
+    out[2] = s_crit_max_cyc / div;
+    out[3] = s_crit_underflow;
+    out[4] = s_wdev_spin_max;
+    out[5] = s_wdev_spin_to;
+    out[6] = s_nmi_in_crit;
+    out[7] = s_crit_max_ra;
 }
 
 extern int   MacIsrSigPostDefHdl(void);
@@ -402,6 +446,7 @@ extern void     wDev_ProcessFiq(void);
 __attribute__((section(".iram0.text")))
 void bsp_wifi_nmi_handler(void) {
     g_nmi_count++;
+    if (s_crit_depth > 0) s_nmi_in_crit++;
     NMIIrqIsOn = 1;
     wDev_ProcessFiq();
     NMIIrqIsOn = 0;
