@@ -138,23 +138,27 @@ extern uint32_t WDEV_INTEREST_EVENT;
 __attribute__((section(".iram0.text")))
 void vPortETSIntrLock(void) {
     if (NMIIrqIsOn == 0) {
-        uint32_t regval = NMI_INT_ENABLE_REG;
         vPortEnterCritical();
-        NMI_INT_ENABLE_REG = 0;
-        do {
-            INT_ENA_WDEV_REG = WDEV_TSF0_REACH_INT;
-        } while (INT_ENA_WDEV_REG != WDEV_TSF0_REACH_INT);
-        NMI_INT_ENABLE_REG = regval;
+        if (s_crit_depth == 1) {
+            uint32_t regval = NMI_INT_ENABLE_REG;
+            NMI_INT_ENABLE_REG = 0;
+            do {
+                INT_ENA_WDEV_REG = WDEV_TSF0_REACH_INT;
+            } while (INT_ENA_WDEV_REG != WDEV_TSF0_REACH_INT);
+            NMI_INT_ENABLE_REG = regval;
+        }
     }
 }
 
 __attribute__((section(".iram0.text")))
 void vPortETSIntrUnlock(void) {
     if (NMIIrqIsOn == 0) {
-        uint32_t regval = NMI_INT_ENABLE_REG;
-        NMI_INT_ENABLE_REG = 0;
-        INT_ENA_WDEV_REG = WDEV_INTEREST_EVENT;
-        NMI_INT_ENABLE_REG = regval;
+        if (s_crit_depth == 1) {
+            uint32_t regval = NMI_INT_ENABLE_REG;
+            NMI_INT_ENABLE_REG = 0;
+            INT_ENA_WDEV_REG = WDEV_INTEREST_EVENT;
+            NMI_INT_ENABLE_REG = regval;
+        }
         vPortExitCritical();
     }
 }
