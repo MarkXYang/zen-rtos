@@ -1,0 +1,46 @@
+// ESP-01S relay bring-up test (make esp8266-relaytest).
+// Toggles the relay on GPIO0 every 3 s forever. No shell/Wi-Fi needed: works on external power.
+// Also blinks the on-board LED (GPIO2) in step with the relay and logs on UART0 (115200).
+
+import "rtos.h" as rtos;
+
+extern fn bsp_get_cpu_freq_hz() -> u32;
+extern fn bsp_init_uart(cpu_freq_hz: u32, baud: u32);
+extern fn bsp_uart_puts(s: char*);
+extern fn bsp_init_led();
+extern fn bsp_set_led(on: bool);
+extern fn bsp_gpio_out_init(pin: u32, level: bool);
+extern fn bsp_gpio_write(pin: u32, level: bool);
+
+def RELAY_PIN: u32 = 0;
+def RELAY_TEST_STACK_WORDS = 256;
+
+let stack_relay: u32[256];
+
+fn task_relay_test(_arg: void*) {
+    bsp_init_led();
+    // Start with the pin HIGH (idle level of GPIO0 at boot).
+    bsp_gpio_out_init(RELAY_PIN, true);
+    let level: bool = true;
+    while true {
+        rtos::rtos_delay(3000);
+        level = !level;
+        bsp_gpio_write(RELAY_PIN, level);
+        bsp_set_led(!level);
+        if level {
+            bsp_uart_puts("[relay-test] GPIO0 = HIGH\n");
+        } else {
+            bsp_uart_puts("[relay-test] GPIO0 = LOW\n");
+        }
+    }
+}
+
+fn main() -> int {
+    let cpu_hz: u32 = bsp_get_cpu_freq_hz();
+    bsp_init_uart(cpu_hz, 115200);
+    bsp_uart_puts("\n[relay-test] toggling GPIO0 every 3 s\n");
+    rtos::rtos_init();
+    rtos::rtos_task_create(task_relay_test, NULL, 5, &stack_relay[0], RELAY_TEST_STACK_WORDS, "RelayTest");
+    rtos::rtos_start(cpu_hz, 1000);
+    return 0;
+}

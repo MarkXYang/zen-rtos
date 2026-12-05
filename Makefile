@@ -174,7 +174,7 @@ ESP8266_WIFI_LIBS := -Wl,--start-group \
 
 BUILD_DIR     := build
 
-.PHONY: all build esp32c6 esp32c6-wifi esp32 esp32-wifi esp8266 esp8266-wifi rt1021 test zenc flash flash-esp32c6 flash-esp32c6-wifi flash-esp32 flash-esp32-wifi flash-esp8266 flash-esp8266-wifi flash-rt1021 shell shell-esp32c6 shell-esp32 shell-esp8266 shell-rt1021 clean
+.PHONY: esp8266-relaytest flash-esp8266-relaytest all build esp32c6 esp32c6-wifi esp32 esp32-wifi esp8266 esp8266-wifi rt1021 test zenc flash flash-esp32c6 flash-esp32c6-wifi flash-esp32 flash-esp32-wifi flash-esp8266 flash-esp8266-wifi flash-rt1021 shell shell-esp32c6 shell-esp32 shell-esp8266 shell-rt1021 clean
 
 all: build
 
@@ -559,6 +559,26 @@ $(BUILD_DIR)/zen_rtos_esp8266.elf: kernel/rtos.c \
 
 $(BUILD_DIR)/zen_rtos_esp8266.bin: $(BUILD_DIR)/zen_rtos_esp8266.elf
 	python3 scripts/esp8266_load.py --image-only $< $@
+
+# ESP-01S relay bring-up test image: toggles GPIO0 every 3 s (app/relay_test.zc)
+esp8266-relaytest: $(BUILD_DIR)/zen_rtos_esp8266_relaytest.bin
+	@ls -lh $(BUILD_DIR)/zen_rtos_esp8266_relaytest.bin
+
+$(BUILD_DIR)/relay_test_zc.c: app/relay_test.zc kernel/include/rtos.h
+	@mkdir -p $(BUILD_DIR)
+	$(ZC) transpile --freestanding app/relay_test.zc -Ikernel/include -o $@
+
+$(BUILD_DIR)/zen_rtos_esp8266_relaytest.elf: kernel/rtos.c arch/xtensa/lx106/vectors.S arch/xtensa/lx106/context.S \
+        bsp/esp8266/startup.S bsp/esp8266/xip_boot.c bsp/esp8266/flash_hal.c $(BUILD_DIR)/esp8266_zc.c \
+        $(BUILD_DIR)/zen_kv_zc.c $(BUILD_DIR)/zen_fs_zc.c $(BUILD_DIR)/zen_ota_zc.c $(BUILD_DIR)/zen_tls_crypto_zc.c \
+        $(BUILD_DIR)/relay_test_zc.c bsp/esp8266/link_xip.ld
+	$(XTENSA_LX106_CC) $(CFLAGS_ESP8266) $(LDFLAGS_ESP8266) $(filter-out %.ld,$^) -lgcc -o $@
+
+$(BUILD_DIR)/zen_rtos_esp8266_relaytest.bin: $(BUILD_DIR)/zen_rtos_esp8266_relaytest.elf
+	python3 scripts/esp8266_load.py --image-only $< $@
+
+flash-esp8266-relaytest: $(BUILD_DIR)/zen_rtos_esp8266_relaytest.elf
+	python3 scripts/esp8266_load.py $(ESP8266_PORT) $<
 
 # ----------------------------------------------------------------------
 # Target 7b: ESP8266 / ESP-01S Wi-Fi 4 + ZenNet Build (48 KB IRAM + XIP IROM)
