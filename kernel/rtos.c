@@ -601,6 +601,23 @@ RTOS_IRAM_FN bool rtos_sem_wait(rtos_sem_t *sem, uint32_t timeout_ticks) {
         return false;
     }
 
+#if defined(RTOS_ARCH_XTENSA_LX106) && !defined(RTOS_HOST_TEST)
+    // Blocking while Level-1 IRQs are masked (PS.INTLEVEL != 0) can never switch tasks
+    // and would spin forever until WDT reset. Log caller RA & fail cleanly instead.
+    if ((flags & 0x0FU) != 0U) {
+        extern void bsp_uart_puts(char *s);
+        extern void bsp_uart_puthex(uint32_t val);
+        uint32_t ra = (uint32_t)(uintptr_t)__builtin_return_address(0);
+        bsp_uart_puts("\n[RTOS BUG] sem_wait PS=");
+        bsp_uart_puthex(flags);
+        bsp_uart_puts(" RA=");
+        bsp_uart_puthex(ra);
+        bsp_uart_puts("\n");
+        rtos_irq_restore(flags);
+        return false;
+    }
+#endif
+
     // Count is 0 -> block current task
     tcb_t *t = (tcb_t *)current_tcb;
     t->state = TASK_STATE_BLOCKED;
