@@ -121,6 +121,20 @@ static uint32_t s_wdev_spin_max = 0;
 static uint32_t s_wdev_spin_to = 0;
 static volatile uint32_t s_nmi_in_crit = 0;
 
+// Persistent RTC User Memory crash/WDT breadcrumb (0x60001200, survives WDT reset)
+#define RTC_DIAG_MAGIC 0x5A435253UL // "ZCRS"
+typedef struct {
+    uint32_t magic;
+    uint32_t tick;
+    uint32_t step;
+    uint32_t crit_depth;
+    uint32_t crit_ra;
+    uint32_t nmi_epc3;
+    uint32_t heap_free;
+    uint32_t oom_cnt;
+} rtc_diag_t;
+#define RTC_DIAG ((volatile rtc_diag_t *)0x60001200UL)
+
 static inline uint32_t osi_read_ccount(void) {
     uint32_t c;
     __asm__ volatile ("rsr %0, ccount" : "=r"(c));
@@ -136,12 +150,15 @@ void vPortEnterCritical(void) {
     }
     s_crit_depth++;
     if (s_crit_depth > s_crit_max_depth) s_crit_max_depth = s_crit_depth;
+    RTC_DIAG->crit_depth = s_crit_depth;
+    RTC_DIAG->crit_ra = (uint32_t)(uintptr_t)__builtin_return_address(0);
 }
 
 __attribute__((section(".iram0.text")))
 void vPortExitCritical(void) {
     if (s_crit_depth > 0) {
         s_crit_depth--;
+        RTC_DIAG->crit_depth = s_crit_depth;
         if (s_crit_depth == 0) {
             uint32_t cyc = osi_read_ccount() - s_crit_start_cc;
             if (cyc > s_crit_max_cyc) {
@@ -205,6 +222,36 @@ void bsp_wifi_get_lock_stats(uint32_t out[8]) {
     out[5] = s_wdev_spin_to;
     out[6] = s_nmi_in_crit;
     out[7] = s_crit_max_ra;
+}
+
+bool bsp_rtc_diag_take_prev(uint32_t out[7]) {
+    bool valid = (RTC_DIAG->magic == RTC_DIAG_MAGIC && RTC_DIAG->tick > 0U);
+    if (valid && out) {
+        out[0] = RTC_DIAG->tick;
+        out[1] = RTC_DIAG->step;
+        out[2] = RTC_DIAG->crit_depth;
+        out[3] = RTC_DIAG->crit_ra;
+        out[4] = RTC_DIAG->nmi_epc3;
+        out[5] = RTC_DIAG->heap_free;
+        out[6] = RTC_DIAG->oom_cnt;
+    }
+    RTC_DIAG->magic      = RTC_DIAG_MAGIC;
+    RTC_DIAG->tick       = 0;
+    RTC_DIAG->step       = 0;
+    RTC_DIAG->crit_depth = 0;
+    RTC_DIAG->crit_ra    = 0;
+    RTC_DIAG->nmi_epc3   = 0;
+    RTC_DIAG->heap_free  = 0;
+    RTC_DIAG->oom_cnt    = 0;
+    return valid;
+}
+
+void bsp_rtc_diag_mark(uint32_t step, uint32_t tick, uint32_t heap_free, uint32_t oom_cnt) {
+    RTC_DIAG->magic     = RTC_DIAG_MAGIC;
+    RTC_DIAG->step      = step;
+    RTC_DIAG->tick      = tick;
+    RTC_DIAG->heap_free = heap_free;
+    RTC_DIAG->oom_cnt   = oom_cnt;
 }
 
 extern int   MacIsrSigPostDefHdl(void);
@@ -447,6 +494,9 @@ __attribute__((section(".iram0.text")))
 void bsp_wifi_nmi_handler(void) {
     g_nmi_count++;
     if (s_crit_depth > 0) s_nmi_in_crit++;
+    uint32_t epc3;
+    __asm__ volatile ("rsr %0, epc3" : "=r"(epc3));
+    RTC_DIAG->nmi_epc3 = epc3;
     NMIIrqIsOn = 1;
     wDev_ProcessFiq();
     NMIIrqIsOn = 0;
