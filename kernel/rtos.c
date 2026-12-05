@@ -501,8 +501,8 @@ void rtos_delay(uint32_t ticks) {
     rtos_schedule();
 
 #ifndef RTOS_HOST_TEST
-    while (t->state == TASK_STATE_BLOCKED) {
-        // Spin until context switch occurs
+    while (((volatile tcb_t *)t)->state == TASK_STATE_BLOCKED) {
+        __asm__ volatile ("" ::: "memory");
     }
 #endif
 }
@@ -617,7 +617,9 @@ RTOS_IRAM_FN bool rtos_sem_wait(rtos_sem_t *sem, uint32_t timeout_ticks) {
     rtos_schedule();
 
 #ifndef RTOS_HOST_TEST
-    while (t->state == TASK_STATE_BLOCKED) {}
+    while (((volatile tcb_t *)t)->state == TASK_STATE_BLOCKED) {
+        __asm__ volatile ("" ::: "memory");
+    }
 #endif
 
     // Check if we timed out (still present in sem->wait_list) vs woken by rtos_sem_signal()
@@ -750,7 +752,9 @@ bool rtos_mutex_lock(rtos_mutex_t *mutex, uint32_t timeout_ticks) {
     rtos_schedule();
 
 #ifndef RTOS_HOST_TEST
-    while (curr->state == TASK_STATE_BLOCKED) {}
+    while (((volatile tcb_t *)curr)->state == TASK_STATE_BLOCKED) {
+        __asm__ volatile ("" ::: "memory");
+    }
 #endif
 
     // Verify whether we acquired ownership or timed out

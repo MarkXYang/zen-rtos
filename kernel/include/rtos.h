@@ -32,7 +32,7 @@ typedef struct tcb {
     uint32_t            id;                  // Task ID (1-based)
     uint32_t            base_priority;       // Assigned base priority (0 = highest, 31 = lowest)
     uint32_t            current_priority;    // Dynamic priority (used in mutex priority inheritance)
-    task_state_t        state;               // READY, BLOCKED, etc.
+    volatile task_state_t state;             // READY, BLOCKED, etc. (volatile: modified by ISRs/other tasks)
     uint32_t            sleep_ticks;         // Remaining sleep ticks before wake
     const char         *name;                // Debug name
     struct tcb         *next_blocked;        // Linked list pointer for sleep / wait queues
