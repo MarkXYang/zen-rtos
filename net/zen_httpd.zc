@@ -31,7 +31,7 @@ def HTTPD_TCP_ESTABLISHED: u32 = 2;
 
 raw {
 #if defined(RTOS_ARCH_XTENSA_LX106)
-#define HTTPD_RX_CAP_VAL    512U
+#define HTTPD_RX_CAP_VAL    1024U
 #define HTTPD_TX_CAP_VAL    512U
 #define HTTPD_STACK_VAL     384U
 #else
