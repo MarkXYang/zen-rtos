@@ -230,6 +230,19 @@ fn bsp_gpio_read(pin: u32) -> bool {
     return (mmio_read32(GPIO_IN_ADDR) & (1 << pin)) != 0;
 }
 
+// Hardware Watchdog Timer (~6.5 s total: stage0=12 (~3.2 s) + stage1=12 (~3.2 s))
+fn bsp_wdt_enable() {
+    mmio_write32(WDT_CTL_ADDR, 0);
+    mmio_write32(WDT_OP_ADDR, 12);
+    mmio_write32(WDT_OP_ND_ADDR, 12);
+    mmio_write32(WDT_RST_ADDR, 0x73);
+    mmio_write32(WDT_CTL_ADDR, 1);
+}
+
+fn bsp_wdt_feed() {
+    mmio_write32(WDT_RST_ADDR, 0x73);
+}
+
 // Shell: "gpio <0|2> out0|out1|in"  (bring-up helper, e.g. relay polarity test)
 fn bsp_cmd_gpio(cmd: char*) {
     let pin: u32 = 99;
