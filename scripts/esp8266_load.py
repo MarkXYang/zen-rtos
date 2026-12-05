@@ -222,12 +222,21 @@ def main():
         entry, segs = parse_elf32_segments(elf_path)
         ram_segs, xip_regions = split_ram_and_xip_segments(segs)
         img = build_esp8266_flash_image(entry, ram_segs)
+        if xip_regions:
+            end_off = max(p + len(d) for p, _v, d in xip_regions)
+            flat = bytearray([0xFF] * max(len(img), end_off))
+            flat[:len(img)] = img
+            for flash_off, _vaddr, data in xip_regions:
+                flat[flash_off:flash_off + len(data)] = data
+            out_bytes = bytes(flat)
+        else:
+            out_bytes = img
         with open(out_path, "wb") as f:
-            f.write(img)
+            f.write(out_bytes)
         seg_desc = ", ".join(f"0x{a:08X} ({len(d)}B)" for a, d in ram_segs)
         xip_desc = ", ".join(f"flash 0x{p:05X}->0x{v:08X} ({len(d)}B)" for p, v, d in xip_regions)
         extra = f", xip=[{xip_desc}]" if xip_regions else ""
-        print(f"Generated ESP8266 0xE9 image: {out_path} ({len(img)}B, entry=0x{entry:08X}, segs=[{seg_desc}]{extra})")
+        print(f"Generated ESP8266 0xE9 image: {out_path} ({len(out_bytes)}B, entry=0x{entry:08X}, segs=[{seg_desc}]{extra})")
         return
 
     import serial  # Deferred so --image-only requires zero third-party packages

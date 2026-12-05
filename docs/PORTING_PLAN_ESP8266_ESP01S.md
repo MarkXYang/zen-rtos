@@ -97,8 +97,9 @@ Works identically on both **1 MB (8 Mbit)** and **4 MB (32 Mbit)** ESP-01S modul
 
 ---
 
-### Phase 5: End-to-End Hardware Verification & Test Guide
-**Goal:** Document and validate the full ESP-01S feature matrix in `docs/TEST_GUIDE_ESP8266_ESP01S.md`:
-- `ZenKV` / `ZenFS` power-cycle persistence tests.
-- Wi-Fi scan, WPA2-PSK join, DHCP lease, ICMP `ping`, DNS, SNTP, HTTP GET, MQTT pub/sub, and WebSocket echo.
-- LAN HTTP `POST /api/ota` streaming firmware update and reboot verification.
+### Phase 5: End-to-End Hardware Verification, Full `ZenNet` Protocols & Test Guide ✅
+**Goal:** Wire the full `ZenTCP` / `ZenMQTT` / `ZenWS` / `ZenMDNS` / `ZenHTTPD` (`POST /api/ota`) stack inside ESP-01S's 80 KB DRAM envelope and document verification in [`docs/TEST_GUIDE_ESP8266_ESP01S.md`](TEST_GUIDE_ESP8266_ESP01S.md):
+- Sized `ZenTCP` (`3` sockets x `768 B` RX ring + `512 B` RTX pool), `ZenHTTPD` (`384`-word stack, `512 B` RX/TX, compact dashboard), `ZenNet` (`512 B` ICMP reply), `flash_hal.c` (`256 B` commit chunk), `SysTimer` (`384` words), and `Shell` (`640` words) cleanly for `RTOS_ARCH_XTENSA_LX106` (~`25 KB` pre-Wi-Fi `ZENH` heap, ~`9 KB` free after connect).
+- Added streaming `POST /api/ota` (with optional `?apply=1` + `100 Continue`) to `net/zen_httpd.zc`, unified XIP `0xE9` + `0x10000` flash/OTA binary generation in `scripts/esp8266_load.py --image-only`, and wired `http`, `mqtt`, `ws`, `mdns`, `httpd`, and `ota fetch http` in `bsp/esp8266/wifi.zc`.
+- Verified `ZenKV`/`ZenFS` persistence, Wi-Fi scan, WPA2-PSK, DHCPv4, `ping`, `dns`, and `sntp` on ESP-01S hardware, plus full host test suite (`31/31 PASS` including `POST /api/ota`) and cross-target builds (`esp8266`, `esp8266-wifi`, `esp32-wifi`, `esp32c6-wifi`).
+- Full hardware checklist for HTTP GET, MQTT pub/sub, WebSocket echo, HTTP/WS dashboard + mDNS, and LAN `POST /api/ota` documented in [`docs/TEST_GUIDE_ESP8266_ESP01S.md`](TEST_GUIDE_ESP8266_ESP01S.md).

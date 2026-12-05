@@ -123,7 +123,28 @@ __attribute__((weak)) void *memcpy(void *dst, const void *src, size_t len) {
     return dst;
 }
 
+// Weak WDEV NMI lock hooks (overridden by wifi_osi.c in esp8266-wifi builds)
+IRAM_FN __attribute__((weak)) void vPortETSIntrLock(void) {}
+IRAM_FN __attribute__((weak)) void vPortETSIntrUnlock(void) {}
+
+#define DPORT_NMI_INT_ENA_REG      (*(volatile uint32_t *)0x3FF00000UL)
+
+IRAM_FN static uint32_t flash_nmi_mask_begin(void) {
+    uint32_t prev = DPORT_NMI_INT_ENA_REG;
+    DPORT_NMI_INT_ENA_REG = 0UL;
+    (void)DPORT_NMI_INT_ENA_REG;
+    __asm__ volatile ("memw\n\trsync" ::: "memory");
+    return prev;
+}
+
+IRAM_FN static void flash_nmi_mask_end(uint32_t prev) {
+    DPORT_NMI_INT_ENA_REG = prev;
+    __asm__ volatile ("memw\n\trsync" ::: "memory");
+}
+
 IRAM_FN static int32_t flash_erase_sector_iram(uint32_t sector_num) {
+    vPortETSIntrLock();
+    uint32_t nmi_prev = flash_nmi_mask_begin();
     uint32_t ps = flash_irq_disable();
     bool cache_was_on = (DPORT_SPI_CACHE_CTRL_REG & DPORT_SPI_CACHE_ENABLE_BIT) != 0;
     if (cache_was_on) ROM_CACHE_READ_DISABLE();
@@ -131,10 +152,14 @@ IRAM_FN static int32_t flash_erase_sector_iram(uint32_t sector_num) {
     int rc = ROM_SPIFLASH_ERASE_SECTOR(sector_num);
     if (cache_was_on) ROM_CACHE_READ_ENABLE(0UL, 0UL, ESP8266_CACHE_SIZE_FLAG);
     flash_irq_restore(ps);
+    flash_nmi_mask_end(nmi_prev);
+    vPortETSIntrUnlock();
     return (rc == 0) ? 0 : -13;
 }
 
 IRAM_FN static int32_t flash_write_chunk_iram(uint32_t addr, const uint32_t *ram_src, uint32_t len) {
+    vPortETSIntrLock();
+    uint32_t nmi_prev = flash_nmi_mask_begin();
     uint32_t ps = flash_irq_disable();
     bool cache_was_on = (DPORT_SPI_CACHE_CTRL_REG & DPORT_SPI_CACHE_ENABLE_BIT) != 0;
     if (cache_was_on) ROM_CACHE_READ_DISABLE();
@@ -142,10 +167,14 @@ IRAM_FN static int32_t flash_write_chunk_iram(uint32_t addr, const uint32_t *ram
     int rc = ROM_SPIFLASH_WRITE(addr, ram_src, (int32_t)len);
     if (cache_was_on) ROM_CACHE_READ_ENABLE(0UL, 0UL, ESP8266_CACHE_SIZE_FLAG);
     flash_irq_restore(ps);
+    flash_nmi_mask_end(nmi_prev);
+    vPortETSIntrUnlock();
     return (rc == 0) ? 0 : -14;
 }
 
 IRAM_FN static int32_t flash_read_chunk_iram(uint32_t addr, uint32_t *ram_dst, uint32_t len) {
+    vPortETSIntrLock();
+    uint32_t nmi_prev = flash_nmi_mask_begin();
     uint32_t ps = flash_irq_disable();
     bool cache_was_on = (DPORT_SPI_CACHE_CTRL_REG & DPORT_SPI_CACHE_ENABLE_BIT) != 0;
     if (cache_was_on) ROM_CACHE_READ_DISABLE();
@@ -153,6 +182,8 @@ IRAM_FN static int32_t flash_read_chunk_iram(uint32_t addr, uint32_t *ram_dst, u
     int rc = ROM_SPIFLASH_READ(addr, ram_dst, (int32_t)len);
     if (cache_was_on) ROM_CACHE_READ_ENABLE(0UL, 0UL, ESP8266_CACHE_SIZE_FLAG);
     flash_irq_restore(ps);
+    flash_nmi_mask_end(nmi_prev);
+    vPortETSIntrUnlock();
     return (rc == 0) ? 0 : -15;
 }
 
@@ -209,15 +240,18 @@ int32_t bsp_flash_read(uint32_t addr, uint8_t *dst, uint32_t len) {
     return 0;
 }
 
-// Static 4 KB DRAM sector buffer for atomic IRAM OTA commit
-static uint32_t s_ota_sector_buf[1024];
+// Static 256 B DRAM buffer for atomic IRAM OTA commit (fits 80 KB ESP8266 Wi-Fi DRAM)
+static uint32_t s_ota_sector_buf[64];
 
 // Atomic IRAM OTA Committer: copies verified Slot B (0x080000) -> ESP8266 Slot A (0x000000) & reboots!
 IRAM_FN int32_t bsp_ota_commit_and_reboot(uint32_t image_size) {
     if (image_size < 64UL || image_size > ZEN_ESP8266_SLOT_B_MAX) {
         return -1;
     }
+    vPortETSIntrLock();
+    (void)flash_nmi_mask_begin();
     (void)flash_irq_disable();
+    WDT_CTL_REG = 0UL;
     if ((DPORT_SPI_CACHE_CTRL_REG & DPORT_SPI_CACHE_ENABLE_BIT) != 0) {
         ROM_CACHE_READ_DISABLE();
     }
@@ -226,12 +260,17 @@ IRAM_FN int32_t bsp_ota_commit_and_reboot(uint32_t image_size) {
     uint32_t aligned_size = (image_size + ZEN_FLASH_SECTOR_SZ - 1UL) & ~(ZEN_FLASH_SECTOR_SZ - 1UL);
     for (uint32_t off = 0; off < aligned_size; off += ZEN_FLASH_SECTOR_SZ) {
         uint32_t dst = ZEN_ESP8266_SLOT_A + off;
-        (void)ROM_SPIFLASH_READ(ZEN_ESP8266_PHYS_SLOT_B + off, s_ota_sector_buf, (int32_t)ZEN_FLASH_SECTOR_SZ);
         (void)ROM_SPIFLASH_ERASE_SECTOR(dst / ZEN_FLASH_SECTOR_SZ);
-        (void)ROM_SPIFLASH_WRITE(dst, s_ota_sector_buf, (int32_t)ZEN_FLASH_SECTOR_SZ);
+        for (uint32_t sub = 0; sub < ZEN_FLASH_SECTOR_SZ; sub += sizeof(s_ota_sector_buf)) {
+            (void)ROM_SPIFLASH_READ(ZEN_ESP8266_PHYS_SLOT_B + off + sub,
+                                    s_ota_sector_buf, (int32_t)sizeof(s_ota_sector_buf));
+            (void)ROM_SPIFLASH_WRITE(dst + sub,
+                                     s_ota_sector_buf, (int32_t)sizeof(s_ota_sector_buf));
+        }
     }
 
-    // Release GPIO2 HIGH before WDT reset so ESP-01S boot-straps into SPI Flash boot mode
+    // Restore 80 MHz CPU divider & release GPIO2 HIGH before WDT reset into SPI Flash boot mode
+    (*(volatile uint32_t *)0x3FF00014UL) &= ~1UL;
     GPIO_OUT_W1TS_REG = (1UL << 2);
     GPIO_ENABLE_W1TC_REG = (1UL << 2);
 

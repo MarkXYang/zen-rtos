@@ -1,5 +1,11 @@
 #include "rtos.h"
 
+#ifdef ESP8266_IRAM_48K
+#define RTOS_IRAM_FN __attribute__((section(".iram0.text")))
+#else
+#define RTOS_IRAM_FN
+#endif
+
 // Hardware registers for ARM Cortex-M4 vs RISC-V RV32IMAC (omitted in host test mode)
 #if defined(RTOS_HOST_TEST)
 // Host simulation stubs
@@ -46,7 +52,7 @@ static inline void rtos_trigger_pendsv(void) {
 #define SCB_MMFAR         ({ uint32_t _v; __asm volatile ("rsr %0, excvaddr" : "=r"(_v)); _v; })
 #define SCB_BFAR          ({ uint32_t _v; __asm volatile ("rsr %0, epc1" : "=r"(_v)); _v; })
 
-uint32_t rtos_irq_save(void) {
+RTOS_IRAM_FN uint32_t rtos_irq_save(void) {
     uint32_t flags;
 #if defined(RTOS_ARCH_XTENSA_LX106)
     __asm volatile ("rsil %0, 15" : "=r"(flags) : : "memory");
@@ -56,7 +62,7 @@ uint32_t rtos_irq_save(void) {
     return flags;
 }
 
-void rtos_irq_restore(uint32_t flags) {
+RTOS_IRAM_FN void rtos_irq_restore(uint32_t flags) {
     __asm volatile ("wsr %0, ps\n\trsync" : : "r"(flags) : "memory");
 }
 
@@ -108,7 +114,7 @@ static uint32_t              g_ready_bitmap = 0;       // Bit N set means priori
 static volatile uint32_t     g_system_ticks = 0;
 static rtos_timer_t         *g_timer_list = NULL;
 
-static void rtos_update_ready_bit(uint32_t prio) {
+RTOS_IRAM_FN static void rtos_update_ready_bit(uint32_t prio) {
     if (prio >= RTOS_MAX_PRIORITIES) return;
     for (uint32_t i = 0; i < RTOS_MAX_TASKS; i++) {
         if (g_tasks[i].state == TASK_STATE_READY && g_tasks[i].current_priority == prio) {
@@ -121,7 +127,11 @@ static void rtos_update_ready_bit(uint32_t prio) {
 
 // Idle & Timer service task stacks
 #define IDLE_STACK_SIZE  128
+#ifdef RTOS_ARCH_XTENSA_LX106
+#define TIMER_STACK_SIZE 384
+#else
 #define TIMER_STACK_SIZE 512
+#endif
 static uint32_t              g_idle_stack[IDLE_STACK_SIZE];
 static rtos_sem_t            g_timer_sem;
 #ifndef RTOS_HOST_TEST
@@ -161,7 +171,7 @@ static void rtos_timer_task(void *arg) {
 }
 #endif
 
-static void rtos_trace_record(rtos_trace_type_t type, uint8_t task_id, uint16_t arg1, uint32_t arg2) {
+RTOS_IRAM_FN static void rtos_trace_record(rtos_trace_type_t type, uint8_t task_id, uint16_t arg1, uint32_t arg2) {
     uint32_t idx = g_trace_head;
     g_trace_buffer[idx].tick = g_system_ticks;
     g_trace_buffer[idx].type = (uint8_t)type;
@@ -394,7 +404,7 @@ tcb_t *rtos_get_current_task(void) {
 }
 
 // O(1) Priority Scheduler with Round-Robin across Equal-Priority Ready Tasks
-void rtos_schedule(void) {
+RTOS_IRAM_FN void rtos_schedule(void) {
     uint32_t flags = rtos_irq_save();
     if (g_ready_bitmap == 0) {
         rtos_irq_restore(flags);
@@ -501,7 +511,7 @@ void rtos_yield(void) {
     rtos_schedule();
 }
 
-uint32_t rtos_get_tick(void) {
+RTOS_IRAM_FN uint32_t rtos_get_tick(void) {
     return g_system_ticks;
 }
 
@@ -574,7 +584,7 @@ void rtos_sem_init(rtos_sem_t *sem, int32_t initial_count, int32_t max_count) {
     sem->wait_list = NULL;
 }
 
-bool rtos_sem_wait(rtos_sem_t *sem, uint32_t timeout_ticks) {
+RTOS_IRAM_FN bool rtos_sem_wait(rtos_sem_t *sem, uint32_t timeout_ticks) {
     if (!sem || !current_tcb) return false;
 
     uint32_t flags = rtos_irq_save();
@@ -626,7 +636,7 @@ bool rtos_sem_wait(rtos_sem_t *sem, uint32_t timeout_ticks) {
     return true;
 }
 
-void rtos_sem_signal_from_isr(rtos_sem_t *sem, bool *higher_prio_woken) {
+RTOS_IRAM_FN void rtos_sem_signal_from_isr(rtos_sem_t *sem, bool *higher_prio_woken) {
     if (!sem) return;
     if (higher_prio_woken) *higher_prio_woken = false;
 
@@ -655,7 +665,7 @@ void rtos_sem_signal_from_isr(rtos_sem_t *sem, bool *higher_prio_woken) {
     rtos_irq_restore(flags);
 }
 
-void rtos_sem_signal(rtos_sem_t *sem) {
+RTOS_IRAM_FN void rtos_sem_signal(rtos_sem_t *sem) {
     if (!sem) return;
 
     uint32_t flags = rtos_irq_save();

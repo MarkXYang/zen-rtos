@@ -121,8 +121,21 @@ let g_pending_frame: u8[1518];
 // Scratch TX frame & L4 payload buffers (static to keep task/timer stack usage < 256B)
 let g_tx_frame: u8[1518];
 let g_udp_tx_buf: u8[1480];
-let g_icmp_reply_buf: u8[1460];
 let g_dhcp_tx_buf: u8[300];
+
+raw {
+#if defined(RTOS_ARCH_XTENSA_LX106)
+#define NET_ICMP_REPLY_CAP 512U
+#else
+#define NET_ICMP_REPLY_CAP 1460U
+#endif
+static uint8_t s_icmp_reply_buf[NET_ICMP_REPLY_CAP];
+static inline size_t   net_icmp_reply_cap(void) { return NET_ICMP_REPLY_CAP; }
+static inline uint8_t *net_icmp_reply_ptr(void) { return s_icmp_reply_buf; }
+}
+
+extern fn net_icmp_reply_cap() -> usize;
+extern fn net_icmp_reply_ptr() -> u8*;
 
 // Ping waiter state
 let g_ping_waiting: bool = false;
@@ -747,18 +760,20 @@ fn icmp_rx(src_ip: u32, ttl: u8, payload: u8*, len: usize) {
 
     if icmp_type == ICMP_TYPE_ECHO_REQ && icmp_code == 0 {
         // Reply immediately to inbound ping (e.g. from Linux host!)
+        let cap_sz: usize = net_icmp_reply_cap();
+        let rbuf: u8* = net_icmp_reply_ptr();
         let reply_len: usize = len;
-        if reply_len > 1460 {
-            reply_len = 1460;
+        if reply_len > cap_sz {
+            reply_len = cap_sz;
         }
-        net_copy(&g_icmp_reply_buf[0], payload, reply_len);
-        g_icmp_reply_buf[0] = ICMP_TYPE_ECHO_REPLY;
-        g_icmp_reply_buf[2] = (u8)0;
-        g_icmp_reply_buf[3] = (u8)0;
-        let csum: u16 = zen_inet_checksum(&g_icmp_reply_buf[0], reply_len);
-        wr_be16(&g_icmp_reply_buf[2], csum);
+        net_copy(rbuf, payload, reply_len);
+        rbuf[0] = ICMP_TYPE_ECHO_REPLY;
+        rbuf[2] = (u8)0;
+        rbuf[3] = (u8)0;
+        let csum: u16 = zen_inet_checksum(rbuf, reply_len);
+        wr_be16(&rbuf[2], csum);
         g_stats.icmp_tx = g_stats.icmp_tx + 1;
-        let _rc: i32 = ip4_send(src_ip, IP_PROTO_ICMP, &g_icmp_reply_buf[0], (u16)reply_len);
+        let _rc: i32 = ip4_send(src_ip, IP_PROTO_ICMP, rbuf, (u16)reply_len);
     } else if icmp_type == ICMP_TYPE_ECHO_REPLY && icmp_code == 0 {
         let id: u16  = rd_be16(&payload[4]);
         let seq: u16 = rd_be16(&payload[6]);

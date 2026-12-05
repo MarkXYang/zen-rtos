@@ -21,12 +21,41 @@ extern fn zen_ws_parse_frame(input: u8*, in_len: usize,
                              out_cap: u16, out_plen: u16*) -> i32;
 extern fn bsp_toggle_led();
 extern fn wifi_drv_free_heap() -> u32;
+extern fn zen_ota_begin() -> i32;
+extern fn zen_ota_write(data: u8*, len: u32) -> i32;
+extern fn zen_ota_finish(expected_sha256_hex: char*) -> i32;
+extern fn zen_ota_apply() -> i32;
 
 // Constants (unique HTTPD_ prefix)
 def HTTPD_TCP_ESTABLISHED: u32 = 2;
-def HTTPD_RX_CAP: usize        = 768;
-def HTTPD_TX_CAP: usize        = 640;
-def HTTPD_STACK_WORDS: u32     = 768;
+
+raw {
+#if defined(RTOS_ARCH_XTENSA_LX106)
+#define HTTPD_RX_CAP_VAL    512U
+#define HTTPD_TX_CAP_VAL    512U
+#define HTTPD_STACK_VAL     384U
+#else
+#define HTTPD_RX_CAP_VAL    768U
+#define HTTPD_TX_CAP_VAL    640U
+#define HTTPD_STACK_VAL     768U
+#endif
+static uint32_t s_httpd_stack_buf[HTTPD_STACK_VAL];
+static uint8_t  s_httpd_rx_storage[HTTPD_RX_CAP_VAL];
+static uint8_t  s_httpd_tx_storage[HTTPD_TX_CAP_VAL];
+static inline size_t    httpd_rx_cap(void)   { return HTTPD_RX_CAP_VAL; }
+static inline size_t    httpd_tx_cap(void)   { return HTTPD_TX_CAP_VAL; }
+static inline uint32_t  httpd_stack_sz(void) { return HTTPD_STACK_VAL; }
+static inline uint32_t *httpd_stack_ptr(void){ return s_httpd_stack_buf; }
+static inline uint8_t  *httpd_rx_ptr(void)   { return s_httpd_rx_storage; }
+static inline uint8_t  *httpd_tx_ptr(void)   { return s_httpd_tx_storage; }
+}
+
+extern fn httpd_rx_cap() -> usize;
+extern fn httpd_tx_cap() -> usize;
+extern fn httpd_stack_sz() -> u32;
+extern fn httpd_stack_ptr() -> u32*;
+extern fn httpd_rx_ptr() -> u8*;
+extern fn httpd_tx_ptr() -> u8*;
 
 // Static server state (zero heap)
 let g_httpd_running: bool      = false;
@@ -36,9 +65,6 @@ let g_httpd_port: u16          = 80;
 let g_httpd_req_cnt: u32       = 0;
 let g_httpd_ws_cnt: u32        = 0;
 
-let g_httpd_stack: u32[768];
-let g_httpd_rx_buf: u8[768];
-let g_httpd_tx_buf: u8[640];
 let g_httpd_ws_plain: u8[128];
 
 fn hd_tolower(c: u8) -> u8 {
@@ -158,35 +184,34 @@ fn hd_send_response(slot: i32, status: char*, ctype: char*, body: u8*, blen: usi
 
 // Send an unmasked RFC 6455 server-to-client WebSocket frame
 fn hd_ws_send_frame(slot: i32, opcode: u8, payload: u8*, plen: usize) -> i32 {
-    if plen + 4 > HTTPD_TX_CAP {
+    let tx: u8* = httpd_tx_ptr();
+    if plen + 4 > httpd_tx_cap() {
         return -1;
     }
     let pos: usize = 0;
-    g_httpd_tx_buf[pos] = (u8)0x80 | (opcode & (u8)0x0F);
+    tx[pos] = (u8)0x80 | (opcode & (u8)0x0F);
     pos = pos + 1;
     if plen < 126 {
-        g_httpd_tx_buf[pos] = (u8)plen;
+        tx[pos] = (u8)plen;
         pos = pos + 1;
     } else {
-        g_httpd_tx_buf[pos]     = (u8)126;
-        g_httpd_tx_buf[pos + 1] = (u8)(plen >> 8);
-        g_httpd_tx_buf[pos + 2] = (u8)(plen & 0xFF);
+        tx[pos]     = (u8)126;
+        tx[pos + 1] = (u8)(plen >> 8);
+        tx[pos + 2] = (u8)(plen & 0xFF);
         pos = pos + 3;
     }
     let i: usize = 0;
     while i < plen {
-        g_httpd_tx_buf[pos + i] = payload[i];
+        tx[pos + i] = payload[i];
         i = i + 1;
     }
-    return zen_tcp_send(slot, &g_httpd_tx_buf[0], (u16)(pos + plen), 2000);
+    return zen_tcp_send(slot, tx, (u16)(pos + plen), 2000);
 }
 
-// Case-insensitively extract "Sec-WebSocket-Key:" header value
-fn hd_extract_ws_key(req: u8*, rlen: usize, out_key: char*, cap: usize) -> bool {
-    let needle: char* = "sec-websocket-key:";
-    let nlen: usize = 18;
+// Case-insensitively find header prefix value start, or -1
+fn hd_find_header_val(req: u8*, rlen: usize, needle: char*, nlen: usize) -> i32 {
     let i: usize = 0;
-    while i + nlen < rlen {
+    while i + nlen <= rlen {
         let ok: bool = true;
         let k: usize = 0;
         while k < nlen {
@@ -201,18 +226,49 @@ fn hd_extract_ws_key(req: u8*, rlen: usize, out_key: char*, cap: usize) -> bool 
             while v < rlen && (req[v] == (u8)' ' || req[v] == (u8)'\t') {
                 v = v + 1;
             }
-            let o: usize = 0;
-            while v < rlen && req[v] != (u8)'\r' && req[v] != (u8)'\n' && o + 1 < cap {
-                out_key[o] = (char)req[v];
-                o = o + 1;
-                v = v + 1;
-            }
-            out_key[o] = '\0';
-            return o >= 16;
+            return (i32)v;
         }
         i = i + 1;
     }
-    return false;
+    return -1;
+}
+
+// Case-insensitively extract "Sec-WebSocket-Key:" header value
+fn hd_extract_ws_key(req: u8*, rlen: usize, out_key: char*, cap: usize) -> bool {
+    let v0: i32 = hd_find_header_val(req, rlen, "sec-websocket-key:", 18);
+    if v0 < 0 { return false; }
+    let v: usize = (usize)v0;
+    let o: usize = 0;
+    while v < rlen && req[v] != (u8)'\r' && req[v] != (u8)'\n' && o + 1 < cap {
+        out_key[o] = (char)req[v];
+        o = o + 1;
+        v = v + 1;
+    }
+    out_key[o] = '\0';
+    return o >= 16;
+}
+
+fn hd_extract_content_length(req: u8*, rlen: usize) -> i32 {
+    let v0: i32 = hd_find_header_val(req, rlen, "content-length:", 15);
+    if v0 < 0 { return -1; }
+    let v: usize = (usize)v0;
+    let val: u32 = 0;
+    let digits: u32 = 0;
+    while v < rlen && req[v] >= (u8)'0' && req[v] <= (u8)'9' {
+        val = val * 10 + (u32)(req[v] - (u8)'0');
+        if val > 2097152 { return -1; }
+        digits = digits + 1;
+        v = v + 1;
+    }
+    if digits == 0 { return -1; }
+    return (i32)val;
+}
+
+fn hd_has_expect_100(req: u8*, rlen: usize) -> bool {
+    let v0: i32 = hd_find_header_val(req, rlen, "expect:", 7);
+    if v0 < 0 { return false; }
+    let v: usize = (usize)v0;
+    return hd_starts_with(&req[v], rlen - v, "100-continue");
 }
 
 fn hd_handle_ws_session(slot: i32, req: u8*, rlen: usize) {
@@ -227,12 +283,15 @@ fn hd_handle_ws_session(slot: i32, req: u8*, rlen: usize) {
         return;
     }
 
+    let tx: u8* = httpd_tx_ptr();
+    let tx_cap: usize = httpd_tx_cap();
+    let rx: u8* = httpd_rx_ptr();
     let p: usize = 0;
-    p = hd_append_str(&g_httpd_tx_buf[0], p, HTTPD_TX_CAP,
+    p = hd_append_str(tx, p, tx_cap,
                       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
-    p = hd_append_str(&g_httpd_tx_buf[0], p, HTTPD_TX_CAP, &accept[0]);
-    p = hd_append_str(&g_httpd_tx_buf[0], p, HTTPD_TX_CAP, "\r\n\r\n");
-    if zen_tcp_send(slot, &g_httpd_tx_buf[0], (u16)p, 2000) < 0 {
+    p = hd_append_str(tx, p, tx_cap, &accept[0]);
+    p = hd_append_str(tx, p, tx_cap, "\r\n\r\n");
+    if zen_tcp_send(slot, tx, (u16)p, 2000) < 0 {
         return;
     }
 
@@ -247,14 +306,14 @@ fn hd_handle_ws_session(slot: i32, req: u8*, rlen: usize) {
 
     let last_push: u32 = rtos::rtos_get_tick();
     while zen_tcp_slot_state(slot) == HTTPD_TCP_ESTABLISHED {
-        let n: i32 = zen_tcp_recv(slot, &g_httpd_rx_buf[0], (u16)256, 500);
+        let n: i32 = zen_tcp_recv(slot, rx, (u16)256, 500);
         if n == 0 {
             break; // Clean EOF
         }
         if n > 0 {
             let op: u8 = 0;
             let plen: u16 = 0;
-            let consumed: i32 = zen_ws_parse_frame(&g_httpd_rx_buf[0], (usize)n,
+            let consumed: i32 = zen_ws_parse_frame(rx, (usize)n,
                                                    &op, &g_httpd_ws_plain[0], (u16)127, &plen);
             if consumed > 0 {
                 if op == (u8)8 { // Close
@@ -297,10 +356,20 @@ fn hd_handle_ws_session(slot: i32, req: u8*, rlen: usize) {
 fn hd_dashboard_html() -> char* {
     let html: char* = (char*)0;
     raw {
+#if defined(RTOS_ARCH_XTENSA_LX106)
+        html =
+            "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>ZenRTOS</title><style>body{font:14px sans-serif;background:#0f172a;color:#e2e8f0;max-width:440px;margin:20px auto}"
+            "button{width:100%;padding:9px;border:0;background:#38bdf8;font-weight:700}</style></head><body><h3>ZenRTOS ESP8266</h3>"
+            "<pre id=o>-</pre><button onclick='ws&&ws.readyState==1?ws.send(\"led\"):fetch(\"/api/led\",{method:\"POST\"})'>Toggle LED</button>"
+            "<script>let ws;function go(){ws=new WebSocket('ws://'+location.host+'/ws');"
+            "ws.onmessage=e=>{let d=JSON.parse(e.data);o.textContent=d.hostname+' '+d.ip+' heap='+d.heap_free+' up='+(d.uptime_ms/1000).toFixed(1)+'s'};"
+            "ws.onclose=()=>setTimeout(go,2000)}go();</script></body></html>";
+#else
         html =
             "<!doctype html><html><head><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<title>ZenRTOS ESP32-C6</title>"
+            "<title>ZenRTOS Dashboard</title>"
             "<style>body{font:15px system-ui;background:#0f172a;color:#e2e8f0;max-width:520px;margin:32px auto;padding:0 16px}"
             ".c{background:#1e293b;border-radius:12px;padding:18px;box-shadow:0 4px 20px #0004}"
             "h1{margin:0 0 12px;font-size:20px;color:#38bdf8}.r{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #334155}"
@@ -319,20 +388,110 @@ fn hd_dashboard_html() -> char* {
             "function go(){ws=new WebSocket('ws://'+location.host+'/ws');"
             "ws.onmessage=e=>{try{u(JSON.parse(e.data))}catch(_){}};ws.onclose=()=>setTimeout(go,2000)}"
             "go();</script></body></html>";
+#endif
     }
     return html;
 }
 
+fn hd_send_ota_err(slot: i32, status: char*, err_code: char*) {
+    let tx: u8* = httpd_tx_ptr();
+    let tx_cap: usize = httpd_tx_cap();
+    let p: usize = 0;
+    p = hd_append_ch(tx, p, tx_cap, '{');
+    p = hd_append_str(tx, p, tx_cap, "\"ok\":false,\"err\":\"");
+    p = hd_append_str(tx, p, tx_cap, err_code);
+    p = hd_append_ch(tx, p, tx_cap, '"');
+    p = hd_append_ch(tx, p, tx_cap, '}');
+    hd_send_response(slot, status, "application/json", tx, p);
+}
+
+fn hd_handle_ota_upload(slot: i32, total: usize, hdr_end: usize, auto_apply: bool) {
+    let rx: u8* = httpd_rx_ptr();
+    let rx_cap: usize = httpd_rx_cap();
+    let tx: u8* = httpd_tx_ptr();
+    let tx_cap: usize = httpd_tx_cap();
+
+    let clen: i32 = hd_extract_content_length(rx, hdr_end);
+    if clen <= 0 || (u32)clen > (u32)1572864 {
+        hd_send_ota_err(slot, "400 Bad Request", "bad_content_length");
+        return;
+    }
+
+    if zen_ota_begin() != 0 {
+        hd_send_ota_err(slot, "500 Internal Error", "ota_begin");
+        return;
+    }
+
+    let expect_100: bool = hd_has_expect_100(rx, hdr_end);
+    let rem: u32 = (u32)clen;
+    let init_body: u32 = (total > hdr_end) ? (u32)(total - hdr_end) : 0;
+    if init_body > rem { init_body = rem; }
+    if init_body > 0 {
+        if zen_ota_write(&rx[hdr_end], init_body) != 0 {
+            hd_send_ota_err(slot, "500 Internal Error", "ota_write");
+            return;
+        }
+        rem = rem - init_body;
+    }
+
+    if rem > 0 && expect_100 {
+        let cont: char* = "HTTP/1.1 100 Continue\r\n\r\n";
+        let _rc: i32 = zen_tcp_send(slot, (u8*)cont, (u16)25, 2000);
+    }
+
+    while rem > 0 {
+        let want: u16 = (rem < (u32)rx_cap) ? (u16)rem : (u16)rx_cap;
+        let n: i32 = zen_tcp_recv(slot, rx, want, 10000);
+        if n <= 0 {
+            hd_send_ota_err(slot, "408 Request Timeout", "rx_timeout");
+            return;
+        }
+        if (u32)n > rem { n = (i32)rem; }
+        if zen_ota_write(rx, (u32)n) != 0 {
+            hd_send_ota_err(slot, "500 Internal Error", "ota_write");
+            return;
+        }
+        rem = rem - (u32)n;
+    }
+
+    if zen_ota_finish((char*)0) != 0 {
+        hd_send_ota_err(slot, "400 Bad Request", "ota_verify_failed");
+        return;
+    }
+
+    let p: usize = 0;
+    p = hd_append_ch(tx, p, tx_cap, '{');
+    p = hd_append_str(tx, p, tx_cap, "\"ok\":true,\"staged\":true,\"size\":");
+    p = hd_append_u32(tx, p, tx_cap, (u32)clen);
+    if auto_apply {
+        p = hd_append_str(tx, p, tx_cap, ",\"rebooting\":true");
+    } else {
+        p = hd_append_str(tx, p, tx_cap, ",\"rebooting\":false");
+    }
+    p = hd_append_ch(tx, p, tx_cap, '}');
+    hd_send_response(slot, "200 OK", "application/json", tx, p);
+    if auto_apply {
+        rtos::rtos_delay(200);
+        let _crc: i32 = zen_ota_apply();
+    }
+}
+
 @used
 fn zen_httpd_handle_conn(slot: i32) {
+    let rx: u8* = httpd_rx_ptr();
+    let rx_cap: usize = httpd_rx_cap();
+    let tx: u8* = httpd_tx_ptr();
+    let tx_cap: usize = httpd_tx_cap();
+
     let total: usize = 0;
+    let hdr_end: usize = 0;
     let deadline: u32 = rtos::rtos_get_tick() + 2000;
-    while total + 1 < HTTPD_RX_CAP {
+    while total + 1 < rx_cap {
         let now: u32 = rtos::rtos_get_tick();
         if (i32)(deadline - now) <= 0 {
             break;
         }
-        let n: i32 = zen_tcp_recv(slot, &g_httpd_rx_buf[total], (u16)(HTTPD_RX_CAP - 1 - total), deadline - now);
+        let n: i32 = zen_tcp_recv(slot, &rx[total], (u16)(rx_cap - 1 - total), deadline - now);
         if n <= 0 {
             break;
         }
@@ -341,9 +500,10 @@ fn zen_httpd_handle_conn(slot: i32) {
         let i: usize = 0;
         let found: bool = false;
         while i + 3 < total {
-            if g_httpd_rx_buf[i] == (u8)'\r' && g_httpd_rx_buf[i + 1] == (u8)'\n' &&
-               g_httpd_rx_buf[i + 2] == (u8)'\r' && g_httpd_rx_buf[i + 3] == (u8)'\n' {
+            if rx[i] == (u8)'\r' && rx[i + 1] == (u8)'\n' &&
+               rx[i + 2] == (u8)'\r' && rx[i + 3] == (u8)'\n' {
                 found = true;
+                hdr_end = i + 4;
                 break;
             }
             i = i + 1;
@@ -357,24 +517,28 @@ fn zen_httpd_handle_conn(slot: i32) {
         zen_tcp_close(slot);
         return;
     }
-    g_httpd_rx_buf[total] = (u8)0;
+    rx[total] = (u8)0;
     g_httpd_req_cnt = g_httpd_req_cnt + 1;
 
-    if hd_starts_with(&g_httpd_rx_buf[0], total, "GET /ws ") {
-        hd_handle_ws_session(slot, &g_httpd_rx_buf[0], total);
-    } else if hd_starts_with(&g_httpd_rx_buf[0], total, "GET /api/status ") {
-        let jlen: usize = hd_build_status_json(&g_httpd_tx_buf[0], HTTPD_TX_CAP);
-        hd_send_response(slot, "200 OK", "application/json", &g_httpd_tx_buf[0], jlen);
-    } else if hd_starts_with(&g_httpd_rx_buf[0], total, "POST /api/led ") ||
-              hd_starts_with(&g_httpd_rx_buf[0], total, "GET /api/led ") {
+    if hd_starts_with(rx, total, "POST /api/ota?apply=1 ") {
+        hd_handle_ota_upload(slot, total, hdr_end, true);
+    } else if hd_starts_with(rx, total, "POST /api/ota ") {
+        hd_handle_ota_upload(slot, total, hdr_end, false);
+    } else if hd_starts_with(rx, total, "GET /ws ") {
+        hd_handle_ws_session(slot, rx, total);
+    } else if hd_starts_with(rx, total, "GET /api/status ") {
+        let jlen: usize = hd_build_status_json(tx, tx_cap);
+        hd_send_response(slot, "200 OK", "application/json", tx, jlen);
+    } else if hd_starts_with(rx, total, "POST /api/led ") ||
+              hd_starts_with(rx, total, "GET /api/led ") {
         bsp_toggle_led();
         let p: usize = 0;
-        p = hd_append_ch(&g_httpd_tx_buf[0], p, HTTPD_TX_CAP, '{');
-        p = hd_append_str(&g_httpd_tx_buf[0], p, HTTPD_TX_CAP, "\"ok\":true,\"action\":\"led_toggled\"");
-        p = hd_append_ch(&g_httpd_tx_buf[0], p, HTTPD_TX_CAP, '}');
-        hd_send_response(slot, "200 OK", "application/json", &g_httpd_tx_buf[0], p);
-    } else if hd_starts_with(&g_httpd_rx_buf[0], total, "GET / ") ||
-              hd_starts_with(&g_httpd_rx_buf[0], total, "GET /index.html ") {
+        p = hd_append_ch(tx, p, tx_cap, '{');
+        p = hd_append_str(tx, p, tx_cap, "\"ok\":true,\"action\":\"led_toggled\"");
+        p = hd_append_ch(tx, p, tx_cap, '}');
+        hd_send_response(slot, "200 OK", "application/json", tx, p);
+    } else if hd_starts_with(rx, total, "GET / ") ||
+              hd_starts_with(rx, total, "GET /index.html ") {
         let html: char* = hd_dashboard_html();
         hd_send_response(slot, "200 OK", "text/html; charset=utf-8", (u8*)html, hd_strlen(html));
     } else {
@@ -417,7 +581,7 @@ fn zen_httpd_start(port: u16) -> i32 {
     if !g_httpd_task_started {
         g_httpd_task_started = true;
         let _rc: i32 = rtos::rtos_task_create(httpd_task, NULL, (u8)7,
-                                              &g_httpd_stack[0], HTTPD_STACK_WORDS, "Httpd");
+                                              httpd_stack_ptr(), httpd_stack_sz(), "Httpd");
     }
     return 0;
 }

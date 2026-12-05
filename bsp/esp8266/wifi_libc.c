@@ -35,6 +35,7 @@ size_t heap_caps_get_dram_free_size(void)               { return (size_t)wifi_he
 uint32_t esp_get_free_heap_size(void)                   { return wifi_heap_free_bytes(); }
 uint32_t esp_get_minimum_free_heap_size(void)           { return wifi_heap_free_bytes(); }
 
+__attribute__((section(".iram0.text"), always_inline))
 static inline void write_byte_safe(uint8_t *d, uint8_t v) {
     uintptr_t addr = (uintptr_t)d;
     if (addr < 0x3FFE8000U || addr >= 0x40000000U) {
@@ -46,6 +47,7 @@ static inline void write_byte_safe(uint8_t *d, uint8_t v) {
     }
 }
 
+__attribute__((section(".iram0.text"), always_inline))
 static inline uint8_t read_byte_safe(const uint8_t *s) {
     uintptr_t addr = (uintptr_t)s;
     if (addr < 0x3FFE8000U || addr >= 0x40000000U) {
@@ -56,6 +58,7 @@ static inline uint8_t read_byte_safe(const uint8_t *s) {
     return *s;
 }
 
+__attribute__((section(".iram0.text")))
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
@@ -112,6 +115,7 @@ void *memmove(void *dst, const void *src, size_t n) {
     return dst;
 }
 
+__attribute__((section(".iram0.text")))
 void *memset(void *dst, int c, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     uint8_t b = (uint8_t)c;

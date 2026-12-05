@@ -582,6 +582,11 @@ $(BUILD_DIR)/zen_rtos_esp8266_wifi.elf: kernel/rtos.c \
                                         $(BUILD_DIR)/esp32c6_wifi_wpa2_zc.c \
                                         $(BUILD_DIR)/zen_net_zc.c \
                                         $(BUILD_DIR)/net_utils_zc.c \
+                                        $(BUILD_DIR)/zen_tcp_zc.c \
+                                        $(BUILD_DIR)/zen_mqtt_zc.c \
+                                        $(BUILD_DIR)/zen_ws_zc.c \
+                                        $(BUILD_DIR)/zen_mdns_zc.c \
+                                        $(BUILD_DIR)/zen_httpd_zc.c \
                                         $(BUILD_DIR)/zen_kv_zc.c \
                                         $(BUILD_DIR)/zen_fs_zc.c \
                                         $(BUILD_DIR)/zen_ota_zc.c \

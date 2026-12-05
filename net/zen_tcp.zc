@@ -14,9 +14,36 @@ extern fn zen_dns_resolve(host: char*, out_ip: u32*, timeout_ms: u32) -> bool;
 
 // Constants
 def TCP_IP_PROTO: u8        = 6;
-def TCP_MAX_SOCKETS: u32    = 4;
-def TCP_RX_RING_CAP: usize  = 8192;
 def TCP_TX_SEG_MAX: usize   = 512;
+
+raw {
+#if defined(RTOS_ARCH_XTENSA_LX106)
+#define ZEN_TCP_MAX_SOCKS   3U
+#define ZEN_TCP_RX_CAP      768U
+#define ZEN_TCP_MSS         536U
+#define ZEN_TCP_WIN_THRESH  384U
+#else
+#define ZEN_TCP_MAX_SOCKS   4U
+#define ZEN_TCP_RX_CAP      8192U
+#define ZEN_TCP_MSS         1360U
+#define ZEN_TCP_WIN_THRESH  1360U
+#endif
+static uint8_t s_tcp_rx_pool[ZEN_TCP_MAX_SOCKS][ZEN_TCP_RX_CAP];
+static uint8_t s_tcp_rtx_pool[ZEN_TCP_MAX_SOCKS][512];
+static inline uint32_t tcp_max_sockets(void) { return ZEN_TCP_MAX_SOCKS; }
+static inline size_t   tcp_rx_cap(void)      { return ZEN_TCP_RX_CAP; }
+static inline uint16_t tcp_mss_val(void)     { return (uint16_t)ZEN_TCP_MSS; }
+static inline size_t   tcp_win_thresh(void)  { return ZEN_TCP_WIN_THRESH; }
+static inline uint8_t *tcp_rx_ring(uint32_t s)  { return s_tcp_rx_pool[s]; }
+static inline uint8_t *tcp_rtx_buf(uint32_t s)  { return s_tcp_rtx_pool[s]; }
+}
+
+extern fn tcp_max_sockets() -> u32;
+extern fn tcp_rx_cap() -> usize;
+extern fn tcp_mss_val() -> u16;
+extern fn tcp_win_thresh() -> usize;
+extern fn tcp_rx_ring(s: u32) -> u8*;
+extern fn tcp_rtx_buf(s: u32) -> u8*;
 
 def TCP_STATE_CLOSED: u32      = 0;
 def TCP_STATE_SYN_SENT: u32    = 1;
@@ -44,19 +71,17 @@ struct TcpSocket {
     rst_rcvd: bool;
     listen_parent: i32;
     accepted: bool;
-    // Circular RX buffer
+    // Circular RX buffer indices (storage in s_tcp_rx_pool)
     rx_head: usize;
     rx_tail: usize;
     rx_count: usize;
-    rx_buf: u8[8192];
-    // Retransmit state for current unacked segment
+    // Retransmit state for current unacked segment (storage in s_tcp_rtx_pool)
     rtx_active: bool;
     rtx_flags: u8;
     rtx_seq: u32;
     rtx_len: u16;
     rtx_last_ms: u32;
     rtx_retries: u32;
-    rtx_buf: u8[512];
     ev_sem: rtos::rtos_sem_t;
 }
 
@@ -139,10 +164,10 @@ fn tcp_send_segment(dst_ip: u32, src_port: u16, dst_port: u16,
     tcp_wr_be16(&g_tcp_tx_buf[14], win);
 
     if is_syn {
-        // MSS option: Kind=2, Len=4, MSS=1360 (0x0550)
+        // MSS option: Kind=2, Len=4
         g_tcp_tx_buf[20] = (u8)2;
         g_tcp_tx_buf[21] = (u8)4;
-        tcp_wr_be16(&g_tcp_tx_buf[22], (u16)1360);
+        tcp_wr_be16(&g_tcp_tx_buf[22], tcp_mss_val());
     }
 
     if plen > 0 && payload != (u8*)0 {
@@ -160,14 +185,14 @@ fn tcp_send_segment(dst_ip: u32, src_port: u16, dst_port: u16,
 }
 
 fn tcp_rx_window(idx: u32) -> u16 {
-    let avail: usize = TCP_RX_RING_CAP - g_tcp_socks[idx].rx_count;
+    let avail: usize = tcp_rx_cap() - g_tcp_socks[idx].rx_count;
     return (u16)avail;
 }
 
 @used
 fn zen_tcp_init() {
     let i: u32 = 0;
-    while i < TCP_MAX_SOCKETS {
+    while i < tcp_max_sockets() {
         g_tcp_socks[i].state      = TCP_STATE_CLOSED;
         g_tcp_socks[i].rx_head    = 0;
         g_tcp_socks[i].rx_tail    = 0;
@@ -207,7 +232,7 @@ fn zen_tcp_rx_ip4(src_ip: u32, payload: u8*, len: usize) {
     // Locate matching established/active socket first
     let idx: i32 = -1;
     let i: u32 = 0;
-    while i < TCP_MAX_SOCKETS {
+    while i < tcp_max_sockets() {
         if g_tcp_socks[i].state != TCP_STATE_CLOSED &&
            g_tcp_socks[i].state != TCP_STATE_LISTEN &&
            g_tcp_socks[i].local_port == dst_port &&
@@ -223,7 +248,7 @@ fn zen_tcp_rx_ip4(src_ip: u32, payload: u8*, len: usize) {
     if idx < 0 && (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0 {
         let lslot: i32 = -1;
         i = 0;
-        while i < TCP_MAX_SOCKETS {
+        while i < tcp_max_sockets() {
             if g_tcp_socks[i].state == TCP_STATE_LISTEN && g_tcp_socks[i].local_port == dst_port {
                 lslot = (i32)i;
                 break;
@@ -233,7 +258,7 @@ fn zen_tcp_rx_ip4(src_ip: u32, payload: u8*, len: usize) {
         if lslot >= 0 {
             let cslot: i32 = -1;
             i = 0;
-            while i < TCP_MAX_SOCKETS {
+            while i < tcp_max_sockets() {
                 if g_tcp_socks[i].state == TCP_STATE_CLOSED {
                     cslot = (i32)i;
                     break;
@@ -318,7 +343,7 @@ fn zen_tcp_rx_ip4(src_ip: u32, payload: u8*, len: usize) {
             g_tcp_socks[s].rtx_active = false;
             g_tcp_socks[s].state      = TCP_STATE_ESTABLISHED;
             let parent: i32 = g_tcp_socks[s].listen_parent;
-            if parent >= 0 && (u32)parent < TCP_MAX_SOCKETS {
+            if parent >= 0 && (u32)parent < tcp_max_sockets() {
                 rtos::rtos_sem_signal(&g_tcp_socks[parent].ev_sem);
             }
             if seg_dlen == 0 && (flags & TCP_FLAG_FIN) == 0 {
@@ -346,15 +371,17 @@ fn zen_tcp_rx_ip4(src_ip: u32, payload: u8*, len: usize) {
     let need_ack: bool = false;
     if seg_dlen > 0 {
         if seg_seq == g_tcp_socks[s].rcv_nxt {
-            let space: usize = TCP_RX_RING_CAP - g_tcp_socks[s].rx_count;
+            let cap_sz: usize = tcp_rx_cap();
+            let ring: u8* = tcp_rx_ring(s);
+            let space: usize = cap_sz - g_tcp_socks[s].rx_count;
             let take: usize = seg_dlen;
             if take > space {
                 take = space;
             }
             let k: usize = 0;
             while k < take {
-                g_tcp_socks[s].rx_buf[g_tcp_socks[s].rx_head] = seg_data[k];
-                g_tcp_socks[s].rx_head = (g_tcp_socks[s].rx_head + 1) % TCP_RX_RING_CAP;
+                ring[g_tcp_socks[s].rx_head] = seg_data[k];
+                g_tcp_socks[s].rx_head = (g_tcp_socks[s].rx_head + 1) % cap_sz;
                 k = k + 1;
             }
             g_tcp_socks[s].rx_count = g_tcp_socks[s].rx_count + take;
@@ -396,7 +423,7 @@ fn zen_tcp_tick(now_ms: u32) {
         return;
     }
     let i: u32 = 0;
-    while i < TCP_MAX_SOCKETS {
+    while i < tcp_max_sockets() {
         if g_tcp_socks[i].state != TCP_STATE_CLOSED && g_tcp_socks[i].rtx_active {
             if (now_ms - g_tcp_socks[i].rtx_last_ms) >= 600 {
                 if g_tcp_socks[i].rtx_retries >= 5 {
@@ -415,7 +442,7 @@ fn zen_tcp_tick(now_ms: u32) {
                         g_tcp_socks[i].rcv_nxt,
                         g_tcp_socks[i].rtx_flags,
                         tcp_rx_window(i),
-                        &g_tcp_socks[i].rtx_buf[0],
+                        tcp_rtx_buf(i),
                         g_tcp_socks[i].rtx_len
                     );
                 }
@@ -433,7 +460,7 @@ fn zen_tcp_connect(dst_ip: u32, dst_port: u16, timeout_ms: u32) -> i32 {
 
     let slot: i32 = -1;
     let i: u32 = 0;
-    while i < TCP_MAX_SOCKETS {
+    while i < tcp_max_sockets() {
         if g_tcp_socks[i].state == TCP_STATE_CLOSED {
             slot = (i32)i;
             break;
@@ -495,7 +522,7 @@ fn zen_tcp_connect(dst_ip: u32, dst_port: u16, timeout_ms: u32) -> i32 {
 
 @used
 fn zen_tcp_send(slot: i32, data: u8*, len: u16, timeout_ms: u32) -> i32 {
-    if slot < 0 || (u32)slot >= TCP_MAX_SOCKETS || data == (u8*)0 {
+    if slot < 0 || (u32)slot >= tcp_max_sockets() || data == (u8*)0 {
         return -1;
     }
     let s: u32 = (u32)slot;
@@ -510,9 +537,10 @@ fn zen_tcp_send(slot: i32, data: u8*, len: u16, timeout_ms: u32) -> i32 {
         if chunk > TCP_TX_SEG_MAX {
             chunk = TCP_TX_SEG_MAX;
         }
+        let rtx: u8* = tcp_rtx_buf(s);
         let k: usize = 0;
         while k < chunk {
-            g_tcp_socks[s].rtx_buf[k] = data[sent + k];
+            rtx[k] = data[sent + k];
             k = k + 1;
         }
         let seq: u32 = g_tcp_socks[s].snd_nxt;
@@ -527,7 +555,7 @@ fn zen_tcp_send(slot: i32, data: u8*, len: u16, timeout_ms: u32) -> i32 {
         let _rc: i32 = tcp_send_segment(
             g_tcp_socks[s].remote_ip, g_tcp_socks[s].local_port, g_tcp_socks[s].remote_port,
             seq, g_tcp_socks[s].rcv_nxt, TCP_FLAG_PSH | TCP_FLAG_ACK,
-            tcp_rx_window(s), &g_tcp_socks[s].rtx_buf[0], (u16)chunk
+            tcp_rx_window(s), rtx, (u16)chunk
         );
 
         // Wait for ACK of this segment (or skip wait if timeout_ms == 0)
@@ -551,7 +579,7 @@ fn zen_tcp_send(slot: i32, data: u8*, len: u16, timeout_ms: u32) -> i32 {
 
 @used
 fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32 {
-    if slot < 0 || (u32)slot >= TCP_MAX_SOCKETS || buf == (u8*)0 || cap == 0 {
+    if slot < 0 || (u32)slot >= tcp_max_sockets() || buf == (u8*)0 || cap == 0 {
         return -1;
     }
     let s: u32 = (u32)slot;
@@ -572,23 +600,26 @@ fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32 {
     }
 
     let flags: u32 = rtos::rtos_irq_save();
-    let old_avail: usize = TCP_RX_RING_CAP - g_tcp_socks[s].rx_count;
+    let cap_sz: usize = tcp_rx_cap();
+    let ring: u8* = tcp_rx_ring(s);
+    let old_avail: usize = cap_sz - g_tcp_socks[s].rx_count;
     let take: usize = g_tcp_socks[s].rx_count;
     if take > (usize)cap {
         take = (usize)cap;
     }
     let k: usize = 0;
     while k < take {
-        buf[k] = g_tcp_socks[s].rx_buf[g_tcp_socks[s].rx_tail];
-        g_tcp_socks[s].rx_tail = (g_tcp_socks[s].rx_tail + 1) % TCP_RX_RING_CAP;
+        buf[k] = ring[g_tcp_socks[s].rx_tail];
+        g_tcp_socks[s].rx_tail = (g_tcp_socks[s].rx_tail + 1) % cap_sz;
         k = k + 1;
     }
     g_tcp_socks[s].rx_count = g_tcp_socks[s].rx_count - take;
-    let new_avail: usize = TCP_RX_RING_CAP - g_tcp_socks[s].rx_count;
+    let new_avail: usize = cap_sz - g_tcp_socks[s].rx_count;
     rtos::rtos_irq_restore(flags);
 
-    // Send TCP Window Update ACK when RX window reopens past MSS (1360 B)
-    if g_tcp_socks[s].state == TCP_STATE_ESTABLISHED && old_avail < 1360 && new_avail >= 1360 {
+    // Send TCP Window Update ACK when RX window reopens past threshold
+    let thresh: usize = tcp_win_thresh();
+    if g_tcp_socks[s].state == TCP_STATE_ESTABLISHED && old_avail < thresh && new_avail >= thresh {
         let _rc: i32 = tcp_send_segment(
             g_tcp_socks[s].remote_ip, g_tcp_socks[s].local_port, g_tcp_socks[s].remote_port,
             g_tcp_socks[s].snd_nxt, g_tcp_socks[s].rcv_nxt,
@@ -600,7 +631,7 @@ fn zen_tcp_recv(slot: i32, buf: u8*, cap: u16, timeout_ms: u32) -> i32 {
 
 @used
 fn zen_tcp_close(slot: i32) {
-    if slot < 0 || (u32)slot >= TCP_MAX_SOCKETS {
+    if slot < 0 || (u32)slot >= tcp_max_sockets() {
         return;
     }
     let s: u32 = (u32)slot;
@@ -630,7 +661,7 @@ fn zen_tcp_listen(local_port: u16) -> i32 {
     }
     let slot: i32 = -1;
     let i: u32 = 0;
-    while i < TCP_MAX_SOCKETS {
+    while i < tcp_max_sockets() {
         if g_tcp_socks[i].state == TCP_STATE_CLOSED {
             slot = (i32)i;
             break;
@@ -656,14 +687,14 @@ fn zen_tcp_listen(local_port: u16) -> i32 {
 
 @used
 fn zen_tcp_accept(listen_slot: i32, timeout_ms: u32) -> i32 {
-    if listen_slot < 0 || (u32)listen_slot >= TCP_MAX_SOCKETS {
+    if listen_slot < 0 || (u32)listen_slot >= tcp_max_sockets() {
         return -1;
     }
     let ls: u32 = (u32)listen_slot;
     let deadline: u32 = rtos::rtos_get_tick() + timeout_ms;
     while g_tcp_socks[ls].state == TCP_STATE_LISTEN {
         let i: u32 = 0;
-        while i < TCP_MAX_SOCKETS {
+        while i < tcp_max_sockets() {
             if (g_tcp_socks[i].state == TCP_STATE_ESTABLISHED ||
                 g_tcp_socks[i].state == TCP_STATE_CLOSE_WAIT) &&
                g_tcp_socks[i].listen_parent == listen_slot &&
@@ -684,7 +715,7 @@ fn zen_tcp_accept(listen_slot: i32, timeout_ms: u32) -> i32 {
 
 @used
 fn zen_tcp_slot_state(slot: i32) -> u32 {
-    if slot >= 0 && (u32)slot < TCP_MAX_SOCKETS {
+    if slot >= 0 && (u32)slot < tcp_max_sockets() {
         return g_tcp_socks[slot].state;
     }
     return TCP_STATE_CLOSED;
@@ -692,7 +723,7 @@ fn zen_tcp_slot_state(slot: i32) -> u32 {
 
 @used
 fn zen_tcp_slot_local_port(slot: i32) -> u16 {
-    if slot >= 0 && (u32)slot < TCP_MAX_SOCKETS && g_tcp_socks[slot].state != TCP_STATE_CLOSED {
+    if slot >= 0 && (u32)slot < tcp_max_sockets() && g_tcp_socks[slot].state != TCP_STATE_CLOSED {
         return g_tcp_socks[slot].local_port;
     }
     return (u16)0;
@@ -700,7 +731,7 @@ fn zen_tcp_slot_local_port(slot: i32) -> u16 {
 
 @used
 fn zen_tcp_slot_remote_port(slot: i32) -> u16 {
-    if slot >= 0 && (u32)slot < TCP_MAX_SOCKETS && g_tcp_socks[slot].state != TCP_STATE_CLOSED {
+    if slot >= 0 && (u32)slot < tcp_max_sockets() && g_tcp_socks[slot].state != TCP_STATE_CLOSED {
         return g_tcp_socks[slot].remote_port;
     }
     return (u16)0;

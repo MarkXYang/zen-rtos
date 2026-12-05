@@ -5,9 +5,12 @@
 
 import "rtos.h" as rtos;
 
-def WIFI_HEAP_END_ADDR: usize = 0x3FFFFF00;
-def HEAP_ALIGN: usize         = 16;
-def HEAP_MAGIC: u32           = 0x5A454E48; // "ZENH"
+def WIFI_HEAP_END_ADDR: usize       = 0x3FFFFF00;
+// Preserve ESP8266 ROM flashchip struct at 0x3FFFC714 (used by ROM_SPIFLASH_* calls)
+def ROM_FLASHCHIP_RESV_START: usize = 0x3FFFC700;
+def ROM_FLASHCHIP_RESV_END: usize   = 0x3FFFC800;
+def HEAP_ALIGN: usize               = 16;
+def HEAP_MAGIC: u32                 = 0x5A454E48; // "ZENH"
 
 struct HeapBlock {
     magic: u32;
@@ -36,12 +39,40 @@ fn heap_ensure_init() {
     }
     g_heap_base = heap_align_up(ebss_addr);
     g_heap_end  = WIFI_HEAP_END_ADDR;
-    if g_heap_end <= g_heap_base + sizeof(HeapBlock) + HEAP_ALIGN {
+    let hdr_sz: usize = sizeof(HeapBlock);
+    if g_heap_end <= g_heap_base + hdr_sz + HEAP_ALIGN {
         return;
+    }
+    if g_heap_base + hdr_sz + HEAP_ALIGN <= ROM_FLASHCHIP_RESV_START &&
+       g_heap_end > ROM_FLASHCHIP_RESV_END + hdr_sz + HEAP_ALIGN {
+        let head: HeapBlock* = (HeapBlock*)g_heap_base;
+        let resv: HeapBlock* = (HeapBlock*)ROM_FLASHCHIP_RESV_START;
+        let tail: HeapBlock* = (HeapBlock*)ROM_FLASHCHIP_RESV_END;
+
+        head.magic = HEAP_MAGIC;
+        head.size  = (u32)(ROM_FLASHCHIP_RESV_START - g_heap_base - hdr_sz);
+        head.next  = resv;
+        head.used  = 0;
+
+        resv.magic = HEAP_MAGIC;
+        resv.size  = (u32)(ROM_FLASHCHIP_RESV_END - ROM_FLASHCHIP_RESV_START - hdr_sz);
+        resv.next  = tail;
+        resv.used  = 1;
+
+        tail.magic = HEAP_MAGIC;
+        tail.size  = (u32)(g_heap_end - ROM_FLASHCHIP_RESV_END - hdr_sz);
+        tail.next  = (HeapBlock*)0;
+        tail.used  = 0;
+
+        g_heap_head = head;
+        return;
+    }
+    if g_heap_base < ROM_FLASHCHIP_RESV_END && g_heap_end > ROM_FLASHCHIP_RESV_END + hdr_sz + HEAP_ALIGN {
+        g_heap_base = ROM_FLASHCHIP_RESV_END;
     }
     g_heap_head = (HeapBlock*)g_heap_base;
     g_heap_head.magic = HEAP_MAGIC;
-    g_heap_head.size  = (u32)(g_heap_end - g_heap_base - sizeof(HeapBlock));
+    g_heap_head.size  = (u32)(g_heap_end - g_heap_base - hdr_sz);
     g_heap_head.next  = (HeapBlock*)0;
     g_heap_head.used  = 0;
 }

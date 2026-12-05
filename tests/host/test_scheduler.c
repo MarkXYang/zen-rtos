@@ -1506,8 +1506,37 @@ static void test_zen_httpd_and_ws_server(void) {
     assert(ws_frame[0] == 0x81); // Unmasked server Text frame pushed after 101!
     assert(zen_httpd_get_ws_count() >= 1);
 
+    // 4. POST /api/ota -> streams valid 80-byte 0xE9 firmware image into Slot B
+    uint8_t ota_req[256];
+    const char *ota_hdr = "POST /api/ota HTTP/1.1\r\nHost: zenrtos.local\r\nContent-Length: 80\r\n\r\n";
+    size_t hlen = strlen(ota_hdr);
+    memcpy(ota_req, ota_hdr, hlen);
+    memset(ota_req + hlen, 0x5A, 80);
+    ota_req[hlen + 0] = 0xE9U;
+    ota_req[hlen + 1] = 2U;
+    ota_req[hlen + 4] = 0x74U; ota_req[hlen + 5] = 0x03U; ota_req[hlen + 6] = 0x10U; ota_req[hlen + 7] = 0x40U;
+    static const uint8_t sta_mac2[6] = { 0x40, 0x4C, 0xCA, 0x53, 0xA2, 0xA4 };
+    static const uint8_t gw_mac2[6]  = { 0x10, 0x6F, 0x3F, 0x64, 0xDC, 0xC2 };
+    g_httpd_cap_len = 0;
+    g_httpd_cap_buf[0] = '\0';
+    g_httpd_cli_seq = 0x21000000U;
+    inject_mock_tcp(gw_mac2, sta_mac2, 0xC0A80101U, 0xC0A8018EU,
+                    41004, 80, g_httpd_cli_seq, 0, 0x02U, NULL, 0);
+    const uint8_t *sa4 = g_mock_tx_buf + 34;
+    uint32_t srv_isn4 = ((uint32_t)sa4[4] << 24) | ((uint32_t)sa4[5] << 16) |
+                        ((uint32_t)sa4[6] << 8)  | sa4[7];
+    g_httpd_cli_seq++;
+    inject_mock_tcp(gw_mac2, sta_mac2, 0xC0A80101U, 0xC0A8018EU,
+                    41004, 80, g_httpd_cli_seq, srv_isn4 + 1U, 0x18U,
+                    ota_req, (uint16_t)(hlen + 80));
+    int32_t c4 = zen_tcp_accept(lslot, 50);
+    assert(c4 >= 0);
+    zen_httpd_handle_conn(c4);
+    assert(strstr((char *)g_httpd_cap_buf, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr((char *)g_httpd_cap_buf, "\"staged\":true,\"size\":80") != NULL);
+
     zen_tcp_close(lslot);
-    printf("          TCP passive LISTEN/ACCEPT, /api/status, /api/led & /ws 101 verified. [PASS]\n");
+    printf("          TCP passive LISTEN/ACCEPT, /api/status, /api/led, /api/ota & /ws 101 verified. [PASS]\n");
 }
 
 // -------------------------------------------------------------------------

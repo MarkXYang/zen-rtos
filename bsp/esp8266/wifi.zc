@@ -45,8 +45,52 @@ extern fn zen_time_format_utc(epoch: u32, buf: char*, cap: usize);
 extern fn zen_kv_set(key: char*, val: u8*, len: u16) -> i32;
 extern fn zen_kv_get(key: char*, out: u8*, cap: u16) -> i32;
 
+extern fn zen_http_get(host: char*, port: u16, path: char*, out_buf: char*, cap: usize, timeout_ms: u32) -> i32;
+extern fn zen_mqtt_connect(host: char*, port: u16, client_id: char*, user: char*, pass: char*, keepalive: u16, timeout_ms: u32) -> i32;
+extern fn zen_mqtt_publish(topic: char*, payload: u8*, len: u16, qos: u8, retain: bool, timeout_ms: u32) -> i32;
+extern fn zen_mqtt_subscribe(topic: char*, qos: u8, timeout_ms: u32) -> i32;
+extern fn zen_mqtt_poll(timeout_ms: u32) -> i32;
+extern fn zen_mqtt_disconnect();
+extern fn zen_mqtt_is_connected() -> bool;
+extern fn zen_mqtt_get_broker() -> char*;
+extern fn zen_mqtt_get_port() -> u16;
+extern fn zen_mqtt_get_tx_count() -> u32;
+extern fn zen_mqtt_get_rx_count() -> u32;
+
+extern fn zen_ws_connect(host: char*, port: u16, path: char*, timeout_ms: u32) -> i32;
+extern fn zen_ws_send_text(text: char*, timeout_ms: u32) -> i32;
+extern fn zen_ws_recv(out_op: u8*, buf: u8*, cap: u16, timeout_ms: u32) -> i32;
+extern fn zen_ws_close();
+extern fn zen_ws_is_connected() -> bool;
+
+extern fn zen_httpd_start(port: u16) -> i32;
+extern fn zen_httpd_stop();
+extern fn zen_httpd_is_running() -> bool;
+extern fn zen_httpd_get_port() -> u16;
+extern fn zen_httpd_get_req_count() -> u32;
+extern fn zen_httpd_get_ws_count() -> u32;
+
+extern fn zen_mdns_set_hostname(name: char*);
+extern fn zen_mdns_get_hostname() -> char*;
+extern fn zen_mdns_announce() -> i32;
+extern fn zen_mdns_get_rx_queries() -> u32;
+extern fn zen_mdns_get_tx_responses() -> u32;
+
+extern fn zen_ota_fetch(use_tls: bool, host: char*, port: u16, path: char*, expected_sha256: char*, timeout_ms: u32) -> i32;
+
 // Compact static buffers (ESP8266 80 KB DRAM friendly)
 let g_scan_buf: u8[8 * 80]; // Up to 8 wifi_ap_record_t entries (80 B each = 640 B)
+let g_http_resp_buf: u8[512];
+
+fn wifi_parse_u32(s: char*) -> u32 {
+    let v: u32 = 0;
+    let i: u32 = 0;
+    while s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + (u32)(s[i] - '0');
+        i = i + 1;
+    }
+    return v;
+}
 
 fn wifi_print_ip(ip: u32) {
     let s: char[20];
@@ -351,6 +395,271 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             bsp_uart_puts("\n");
         } else {
             bsp_uart_puts("[dns] Lookup failed.\n");
+        }
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "http ") {
+        let host: char[64];
+        let port_s: char[12];
+        let path: char[64];
+        if bsp_copy_token(&cmd[5], &host[0], 64) == 0 {
+            bsp_uart_puts("Usage: http <host> [port] [path]\n");
+            return true;
+        }
+        let p1: char* = bsp_skip_token(&cmd[5]);
+        let port: u16 = (u16)80;
+        if bsp_copy_token(p1, &port_s[0], 12) > 0 {
+            let pv: u32 = wifi_parse_u32(&port_s[0]);
+            if pv > 0 && pv <= 65535 { port = (u16)pv; }
+            let p2: char* = bsp_skip_token(p1);
+            if bsp_copy_token(p2, &path[0], 64) == 0 { path[0] = '/'; path[1] = '\0'; }
+        } else {
+            path[0] = '/'; path[1] = '\0';
+        }
+        let n: i32 = zen_http_get(&host[0], port, &path[0], (char*)&g_http_resp_buf[0], 511, 5000);
+        if n > 0 {
+            g_http_resp_buf[n] = (u8)0;
+            bsp_uart_puts((char*)&g_http_resp_buf[0]);
+            bsp_uart_puts("\n");
+        } else {
+            bsp_uart_puts("[http] Request failed (err="); bsp_put_i32(n); bsp_uart_puts(")\n");
+        }
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "mqtt") && (cmd[4] == '\0' || cmd[4] == ' ') {
+        if bsp_starts_with(cmd, "mqtt status") || cmd[4] == '\0' {
+            bsp_uart_puts("[mqtt] State  : ");
+            if zen_mqtt_is_connected() {
+                bsp_uart_puts("CONNECTED (");
+                bsp_uart_puts(zen_mqtt_get_broker());
+                bsp_uart_putc(':');
+                bsp_uart_putdec((u32)zen_mqtt_get_port());
+                bsp_uart_puts(")\n");
+            } else {
+                bsp_uart_puts("DISCONNECTED\n");
+            }
+            bsp_uart_puts("[mqtt] TX/RX  : ");
+            bsp_uart_putdec(zen_mqtt_get_tx_count());
+            bsp_uart_puts(" / ");
+            bsp_uart_putdec(zen_mqtt_get_rx_count());
+            bsp_uart_puts("\n");
+            return true;
+        }
+        if bsp_starts_with(cmd, "mqtt connect ") {
+            let host: char[64];
+            let port_s: char[12];
+            if bsp_copy_token(&cmd[13], &host[0], 64) == 0 {
+                bsp_uart_puts("Usage: mqtt connect <host> [port]\n");
+                return true;
+            }
+            let port: u16 = (u16)1883;
+            let p1: char* = bsp_skip_token(&cmd[13]);
+            if bsp_copy_token(p1, &port_s[0], 12) > 0 {
+                let pv: u32 = wifi_parse_u32(&port_s[0]);
+                if pv > 0 && pv <= 65535 { port = (u16)pv; }
+            }
+            let rc: i32 = zen_mqtt_connect(&host[0], port, "zenrtos-esp8266", (char*)0, (char*)0, (u16)60, 5000);
+            if rc == 0 { bsp_uart_puts("[mqtt] Connected.\n"); }
+            else { bsp_uart_puts("[mqtt] Connect failed (err="); bsp_put_i32(rc); bsp_uart_puts(")\n"); }
+            return true;
+        }
+        if bsp_starts_with(cmd, "mqtt pub ") {
+            let topic: char[64];
+            if bsp_copy_token(&cmd[9], &topic[0], 64) == 0 {
+                bsp_uart_puts("Usage: mqtt pub <topic> <msg>\n");
+                return true;
+            }
+            let msg: char* = bsp_skip_token(&cmd[9]);
+            let mlen: u16 = 0;
+            while msg[mlen] != '\0' && mlen < (u16)255 { mlen = mlen + (u16)1; }
+            let rc: i32 = zen_mqtt_publish(&topic[0], (u8*)msg, mlen, (u8)0, false, 3000);
+            if rc == 0 { bsp_uart_puts("[mqtt] Published.\n"); }
+            else { bsp_uart_puts("[mqtt] Publish failed (err="); bsp_put_i32(rc); bsp_uart_puts(")\n"); }
+            return true;
+        }
+        if bsp_starts_with(cmd, "mqtt sub ") {
+            let topic: char[64];
+            if bsp_copy_token(&cmd[9], &topic[0], 64) == 0 {
+                bsp_uart_puts("Usage: mqtt sub <topic>\n");
+                return true;
+            }
+            let rc: i32 = zen_mqtt_subscribe(&topic[0], (u8)0, 3000);
+            if rc == 0 { bsp_uart_puts("[mqtt] Subscribed.\n"); }
+            else { bsp_uart_puts("[mqtt] Subscribe failed (err="); bsp_put_i32(rc); bsp_uart_puts(")\n"); }
+            return true;
+        }
+        if bsp_starts_with(cmd, "mqtt poll") {
+            let _rc: i32 = zen_mqtt_poll(1000);
+            return true;
+        }
+        if bsp_starts_with(cmd, "mqtt disconnect") {
+            zen_mqtt_disconnect();
+            bsp_uart_puts("[mqtt] Disconnected.\n");
+            return true;
+        }
+        bsp_uart_puts("Usage: mqtt [connect <host> [port] | pub <t> <m> | sub <t> | poll | status | disconnect]\n");
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "ws") && (cmd[2] == '\0' || cmd[2] == ' ') {
+        if bsp_starts_with(cmd, "ws connect ") {
+            let host: char[64];
+            let port_s: char[12];
+            let path: char[64];
+            if bsp_copy_token(&cmd[11], &host[0], 64) == 0 {
+                bsp_uart_puts("Usage: ws connect <host> [port] [path]\n");
+                return true;
+            }
+            let port: u16 = (u16)80;
+            let p1: char* = bsp_skip_token(&cmd[11]);
+            if bsp_copy_token(p1, &port_s[0], 12) > 0 {
+                let pv: u32 = wifi_parse_u32(&port_s[0]);
+                if pv > 0 && pv <= 65535 { port = (u16)pv; }
+                let p2: char* = bsp_skip_token(p1);
+                if bsp_copy_token(p2, &path[0], 64) == 0 { path[0] = '/'; path[1] = '\0'; }
+            } else {
+                path[0] = '/'; path[1] = '\0';
+            }
+            let rc: i32 = zen_ws_connect(&host[0], port, &path[0], 5000);
+            if rc == 0 { bsp_uart_puts("[ws] Connected.\n"); }
+            else { bsp_uart_puts("[ws] Connect failed (err="); bsp_put_i32(rc); bsp_uart_puts(")\n"); }
+            return true;
+        }
+        if bsp_starts_with(cmd, "ws send ") {
+            let rc: i32 = zen_ws_send_text(&cmd[8], 3000);
+            if rc >= 0 { bsp_uart_puts("[ws] Sent.\n"); }
+            else { bsp_uart_puts("[ws] Send failed (err="); bsp_put_i32(rc); bsp_uart_puts(")\n"); }
+            return true;
+        }
+        if bsp_starts_with(cmd, "ws recv") {
+            let op: u8 = 0;
+            let n: i32 = zen_ws_recv(&op, &g_http_resp_buf[0], (u16)255, 2000);
+            if n > 0 {
+                g_http_resp_buf[n] = (u8)0;
+                bsp_uart_puts("[ws] RX: ");
+                bsp_uart_puts((char*)&g_http_resp_buf[0]);
+                bsp_uart_puts("\n");
+            } else {
+                bsp_uart_puts("[ws] No frame (rc="); bsp_put_i32(n); bsp_uart_puts(")\n");
+            }
+            return true;
+        }
+        if bsp_starts_with(cmd, "ws close") {
+            zen_ws_close();
+            bsp_uart_puts("[ws] Closed.\n");
+            return true;
+        }
+        bsp_uart_puts("[ws] State: ");
+        if zen_ws_is_connected() { bsp_uart_puts("CONNECTED\n"); } else { bsp_uart_puts("DISCONNECTED\n"); }
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "httpd") && (cmd[5] == '\0' || cmd[5] == ' ') {
+        if bsp_starts_with(cmd, "httpd start") {
+            let port_s: char[12];
+            let port: u16 = (u16)80;
+            if bsp_copy_token(&cmd[11], &port_s[0], 12) > 0 {
+                let pv: u32 = wifi_parse_u32(&port_s[0]);
+                if pv > 0 && pv <= 65535 { port = (u16)pv; }
+            }
+            let rc: i32 = zen_httpd_start(port);
+            if rc == 0 {
+                bsp_uart_puts("[httpd] Listening on port ");
+                bsp_uart_putdec((u32)port);
+                bsp_uart_puts("\n");
+            } else {
+                bsp_uart_puts("[httpd] Start failed (err="); bsp_put_i32(rc); bsp_uart_puts(")\n");
+            }
+            return true;
+        }
+        if bsp_starts_with(cmd, "httpd stop") {
+            zen_httpd_stop();
+            bsp_uart_puts("[httpd] Stopped.\n");
+            return true;
+        }
+        bsp_uart_puts("[httpd] State: ");
+        if zen_httpd_is_running() {
+            bsp_uart_puts("RUNNING (port=");
+            bsp_uart_putdec((u32)zen_httpd_get_port());
+            bsp_uart_puts(", reqs=");
+            bsp_uart_putdec(zen_httpd_get_req_count());
+            bsp_uart_puts(", ws=");
+            bsp_uart_putdec(zen_httpd_get_ws_count());
+            bsp_uart_puts(")\n");
+        } else {
+            bsp_uart_puts("STOPPED\n");
+        }
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "mdns") && (cmd[4] == '\0' || cmd[4] == ' ') {
+        if bsp_starts_with(cmd, "mdns name ") {
+            let name: char[32];
+            if bsp_copy_token(&cmd[10], &name[0], 32) > 0 {
+                zen_mdns_set_hostname(&name[0]);
+                let _rc: i32 = zen_mdns_announce();
+                bsp_uart_puts("[mdns] Hostname set to ");
+                bsp_uart_puts(zen_mdns_get_hostname());
+                bsp_uart_puts("\n");
+            }
+            return true;
+        }
+        if bsp_starts_with(cmd, "mdns announce") {
+            let _rc: i32 = zen_mdns_announce();
+            bsp_uart_puts("[mdns] Announced ");
+            bsp_uart_puts(zen_mdns_get_hostname());
+            bsp_uart_puts("\n");
+            return true;
+        }
+        bsp_uart_puts("[mdns] Host: ");
+        bsp_uart_puts(zen_mdns_get_hostname());
+        bsp_uart_puts(" | Queries=");
+        bsp_uart_putdec(zen_mdns_get_rx_queries());
+        bsp_uart_puts(" Replies=");
+        bsp_uart_putdec(zen_mdns_get_tx_responses());
+        bsp_uart_puts("\n");
+        return true;
+    }
+
+    if bsp_starts_with(cmd, "ota fetch ") {
+        let proto: char[12];
+        let host: char[64];
+        let port_s: char[12];
+        let path: char[64];
+        let sha: char[72];
+        if bsp_copy_token(&cmd[10], &proto[0], 12) == 0 {
+            bsp_uart_puts("Usage: ota fetch http <host> <port> <path> [sha256]\n");
+            return true;
+        }
+        if bsp_starts_with(&proto[0], "https") {
+            bsp_uart_puts("[ota] HTTPS TLS is disabled on 80KB ESP8266; use 'ota fetch http ...' or 'POST /api/ota'.\n");
+            return true;
+        }
+        let p1: char* = bsp_skip_token(&cmd[10]);
+        if bsp_copy_token(p1, &host[0], 64) == 0 {
+            bsp_uart_puts("Usage: ota fetch http <host> <port> <path> [sha256]\n");
+            return true;
+        }
+        let p2: char* = bsp_skip_token(p1);
+        if bsp_copy_token(p2, &port_s[0], 12) == 0 {
+            bsp_uart_puts("Usage: ota fetch http <host> <port> <path> [sha256]\n");
+            return true;
+        }
+        let p3: char* = bsp_skip_token(p2);
+        if bsp_copy_token(p3, &path[0], 64) == 0 {
+            bsp_uart_puts("Usage: ota fetch http <host> <port> <path> [sha256]\n");
+            return true;
+        }
+        let p4: char* = bsp_skip_token(p3);
+        let has_sha: bool = bsp_copy_token(p4, &sha[0], 72) > 0;
+        let port: u16 = (u16)wifi_parse_u32(&port_s[0]);
+        let rc: i32 = zen_ota_fetch(false, &host[0], port, &path[0], has_sha ? &sha[0] : (char*)0, 15000);
+        if rc == 0 {
+            bsp_uart_puts("[ota] Staged & verified! Run 'ota apply' to flash Slot A & reboot.\n");
+        } else {
+            bsp_uart_puts("[ota] Fetch failed (err="); bsp_put_i32(rc); bsp_uart_puts(")\n");
         }
         return true;
     }

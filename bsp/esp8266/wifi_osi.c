@@ -186,10 +186,14 @@ void os_update_cpu_frequency(uint32_t mhz) {
     ets_update_cpu_frequency(g_esp_ticks_per_us);
 }
 
+__attribute__((section(".iram0.text")))
 int64_t esp_timer_get_time(void) {
-    return (int64_t)rtos_get_tick() * 1000LL;
+    // 1000 = 1024 - 16 - 8 avoids libgcc __muldi3 in .irom0.text
+    uint64_t t = (uint64_t)rtos_get_tick();
+    return (int64_t)((t << 10) - (t << 4) - (t << 3));
 }
 
+__attribute__((section(".iram0.text")))
 uint32_t esp_log_early_timestamp(void) { return rtos_get_tick(); }
 void esp_log_write(int level, const char *tag, const char *fmt, ...) {
     (void)tag;
@@ -243,11 +247,15 @@ int omac1_aes_128(const uint8_t *k, const uint8_t *d, size_t l, uint8_t *mac) { 
 uint8_t *ccmp_decrypt(const uint8_t *tk, const void *hdr, const uint8_t *d, size_t dl, size_t *outl) { (void)tk; (void)hdr; (void)d; (void)dl; if (outl) *outl = 0; return NULL; }
 uint8_t *ccmp_encrypt(const uint8_t *tk, uint8_t *f, size_t l, size_t hl, uint8_t *qos, uint8_t *pn, int kid, size_t *el) { (void)tk; (void)f; (void)l; (void)hl; (void)qos; (void)pn; (void)kid; if (el) *el = 0; return NULL; }
 
-// Weak IPv6 / mDNS / TCP stubs so ESP8266-WiFi keeps DRAM lean (~40 KB free Wi-Fi heap)
+// Weak IPv6 / mDNS / TCP / TLS stubs for 80 KB DRAM ESP8266 profiles
 __attribute__((weak)) void zen_net6_init(const uint8_t mac[6]) { (void)mac; }
 __attribute__((weak)) void zen_net6_set_link(bool up) { (void)up; }
 __attribute__((weak)) void zen_net6_rx_frame(const uint8_t *f, uint16_t l) { (void)f; (void)l; }
 __attribute__((weak)) void zen_net6_tick(uint32_t ms) { (void)ms; }
+__attribute__((weak)) bool zen_net6_has_global(void) { return false; }
+__attribute__((weak)) bool zen_net6_has_link_local(void) { return false; }
+__attribute__((weak)) void zen_net6_get_global(uint8_t *out) { if (out) memset(out, 0, 16); }
+__attribute__((weak)) void zen_net6_get_link_local(uint8_t *out) { if (out) memset(out, 0, 16); }
 __attribute__((weak)) void zen_mdns_init(void) {}
 __attribute__((weak)) void zen_mdns_announce(void) {}
 __attribute__((weak)) bool zen_mdns_is_local_name(const char *n) { (void)n; return false; }
@@ -256,6 +264,15 @@ __attribute__((weak)) void zen_mdns_rx(const uint8_t *p, uint16_t l, uint32_t sr
 __attribute__((weak)) void zen_tcp_init(void) {}
 __attribute__((weak)) void zen_tcp_rx_ip4(uint32_t src_ip, const uint8_t *seg, uint16_t len) { (void)src_ip; (void)seg; (void)len; }
 __attribute__((weak)) void zen_tcp_tick(uint32_t now_ms) { (void)now_ms; }
+__attribute__((weak)) bool    zen_tls_is_connected(void) { return false; }
+__attribute__((weak)) int32_t zen_tls_connect(const char *h, uint16_t p, uint32_t ms) { (void)h; (void)p; (void)ms; return -99; }
+__attribute__((weak)) int32_t zen_tls_send(const uint8_t *d, uint16_t l, uint32_t ms) { (void)d; (void)l; (void)ms; return -99; }
+__attribute__((weak)) int32_t zen_tls_recv(uint8_t *b, uint16_t c, uint32_t ms) { (void)b; (void)c; (void)ms; return -99; }
+__attribute__((weak)) void    zen_tls_close(void) {}
+
+uint32_t wifi_drv_free_heap(void) {
+    return wifi_heap_free_bytes();
+}
 
 void esp_phy_load_cal_and_init(phy_rf_module_t module) {
     (void)module;
@@ -482,6 +499,7 @@ void __wifi_task_delete(void *task) {
     if (s) wifi_heap_free(s);
 }
 
+__attribute__((section(".iram0.text")))
 void __wifi_task_yield_from_isr(void) {
     rtos_schedule();
 }
@@ -555,6 +573,7 @@ void __wifi_queue_delete(void *queue) {
     wifi_heap_free(q);
 }
 
+__attribute__((section(".iram0.text")))
 int __wifi_queue_send(void *queue, void *item, uint32_t block_time_tick, uint32_t pos) {
     if (!queue || !item) return 0;
     osi_queue_t *q = (osi_queue_t *)queue;
@@ -564,16 +583,18 @@ int __wifi_queue_send(void *queue, void *item, uint32_t block_time_tick, uint32_
     }
     uint32_t flags = rtos_irq_save();
     if (pos == OSI_QUEUE_SEND_FRONT) {
-        q->tail = (q->tail + q->cap - 1U) % q->cap;
+        q->tail = (q->tail == 0U) ? (q->cap - 1U) : (q->tail - 1U);
         memcpy(q->buf + (q->tail * q->item_sz), item, q->item_sz);
         if (q->count < q->cap) q->count++;
     } else {
         if (pos == OSI_QUEUE_SEND_OVERWRITE && q->count >= q->cap) {
-            q->tail = (q->tail + 1U) % q->cap;
+            uint32_t nt = q->tail + 1U;
+            q->tail = (nt >= q->cap) ? 0U : nt;
             q->count--;
         }
         memcpy(q->buf + (q->head * q->item_sz), item, q->item_sz);
-        q->head = (q->head + 1U) % q->cap;
+        uint32_t nh = q->head + 1U;
+        q->head = (nh >= q->cap) ? 0U : nh;
         q->count++;
     }
     rtos_irq_restore(flags);
@@ -581,6 +602,7 @@ int __wifi_queue_send(void *queue, void *item, uint32_t block_time_tick, uint32_
     return 1;
 }
 
+__attribute__((section(".iram0.text")))
 int __wifi_queue_send_from_isr(void *queue, void *item, int *hptw) {
     if (!queue || !item) return 0;
     osi_queue_t *q = (osi_queue_t *)queue;
@@ -591,7 +613,8 @@ int __wifi_queue_send_from_isr(void *queue, void *item, int *hptw) {
     }
     if (q->slots_free.count > 0) q->slots_free.count--;
     memcpy(q->buf + (q->head * q->item_sz), item, q->item_sz);
-    q->head = (q->head + 1U) % q->cap;
+    uint32_t nh = q->head + 1U;
+    q->head = (nh >= q->cap) ? 0U : nh;
     q->count++;
     bool woken = false;
     rtos_sem_signal_from_isr(&q->items_avail, &woken);
@@ -614,6 +637,7 @@ int __wifi_queue_recv(void *queue, void *item, uint32_t block_time_tick) {
     return 1;
 }
 
+__attribute__((section(".iram0.text")))
 uint32_t __wifi_queue_msg_num(void *queue) {
     return queue ? ((osi_queue_t *)queue)->count : 0U;
 }
@@ -671,12 +695,14 @@ void __wifi_semphr_delete(void *semphr) {
     if (semphr) wifi_heap_free(semphr);
 }
 
+__attribute__((section(".iram0.text")))
 int32_t __wifi_semphr_take(void *semphr, uint32_t block_time_tick) {
     if (!semphr) return 0;
     uint32_t timeout = (block_time_tick == OSI_FUNCS_TIME_BLOCKING) ? RTOS_WAIT_FOREVER : block_time_tick;
     return rtos_sem_wait((rtos_sem_t *)semphr, timeout) ? 1 : 0;
 }
 
+__attribute__((section(".iram0.text")))
 int32_t __wifi_semphr_give(void *semphr) {
     if (!semphr) return 0;
     rtos_sem_signal((rtos_sem_t *)semphr);
