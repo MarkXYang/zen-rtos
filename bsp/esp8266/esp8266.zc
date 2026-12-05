@@ -186,6 +186,61 @@ fn bsp_toggle_led() {
     }
 }
 
+// Generic GPIO (ESP-01S exposes GPIO0 and GPIO2; UART pins are deliberately not supported here)
+def GPIO_IN_ADDR: u32            = 0x60000318;
+def PERIPHS_IO_MUX_GPIO0_U_ADDR: u32 = 0x60000834;
+
+fn bsp_gpio_mux_addr(pin: u32) -> u32 {
+    if pin == 0 { return PERIPHS_IO_MUX_GPIO0_U_ADDR; }
+    return PERIPHS_IO_MUX_GPIO2_U_ADDR;
+}
+
+// Configure pin as push-pull output; level is written BEFORE the driver is enabled (glitch-free).
+fn bsp_gpio_out_init(pin: u32, level: bool) {
+    if pin != 0 && pin != 2 { return; }
+    if level { mmio_write32(GPIO_OUT_W1TS_ADDR, (1 << pin)); } else { mmio_write32(GPIO_OUT_W1TC_ADDR, (1 << pin)); }
+    mmio_write32(bsp_gpio_mux_addr(pin), 0x80);                  // function 0 (GPIO), pull-up
+    mmio_write32(0x60000328 + pin * 4, 0);                       // GPIO_PINn: push-pull, no irq
+    mmio_write32(GPIO_ENABLE_W1TS_ADDR, (1 << pin));
+}
+
+// Configure pin as input with pull-up.
+fn bsp_gpio_in_init(pin: u32) {
+    if pin != 0 && pin != 2 { return; }
+    mmio_write32(GPIO_ENABLE_W1TC_ADDR, (1 << pin));
+    mmio_write32(bsp_gpio_mux_addr(pin), 0x80);
+    mmio_write32(0x60000328 + pin * 4, 0);
+}
+
+fn bsp_gpio_write(pin: u32, level: bool) {
+    if level { mmio_write32(GPIO_OUT_W1TS_ADDR, (1 << pin)); } else { mmio_write32(GPIO_OUT_W1TC_ADDR, (1 << pin)); }
+}
+
+fn bsp_gpio_read(pin: u32) -> bool {
+    return (mmio_read32(GPIO_IN_ADDR) & (1 << pin)) != 0;
+}
+
+// Shell: "gpio <0|2> out0|out1|in"  (bring-up helper, e.g. relay polarity test)
+fn bsp_cmd_gpio(cmd: char*) {
+    let pin: u32 = 99;
+    if cmd[5] == '0' { pin = 0; } else if cmd[5] == '2' { pin = 2; }
+    if pin == 99 || cmd[6] != ' ' {
+        bsp_uart_puts("usage: gpio <0|2> out0|out1|in\n");
+        return;
+    }
+    let a: char* = &cmd[7];
+    if bsp_streq(a, "out0") {
+        bsp_gpio_out_init(pin, false); bsp_uart_puts("gpio out LOW\n");
+    } else if bsp_streq(a, "out1") {
+        bsp_gpio_out_init(pin, true); bsp_uart_puts("gpio out HIGH\n");
+    } else if bsp_streq(a, "in") {
+        bsp_gpio_in_init(pin);
+        if bsp_gpio_read(pin) { bsp_uart_puts("gpio in = 1\n"); } else { bsp_uart_puts("gpio in = 0\n"); }
+    } else {
+        bsp_uart_puts("usage: gpio <0|2> out0|out1|in\n");
+    }
+}
+
 // Exported for arch/xtensa/lx106/context.S: Synchronous fault diagnostic dump
 @used
 fn bsp_xtensa_fault_print(fault_sp: u32*) {
@@ -881,6 +936,8 @@ fn bsp_shell_exec(raw_cmd: char*, sensor_q: rtos::rtos_queue_t*,
         bsp_cmd_kv(cmd);
     } else if bsp_starts_with(cmd, "fs") && (cmd[2] == '\0' || cmd[2] == ' ') {
         bsp_cmd_fs(cmd);
+    } else if bsp_starts_with(cmd, "gpio ") {
+        bsp_cmd_gpio(cmd);
     } else if bsp_wifi_shell_cmd(cmd) {
         return;
     } else if bsp_starts_with(cmd, "ota") && (cmd[3] == '\0' || cmd[3] == ' ') {
