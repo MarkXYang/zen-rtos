@@ -374,7 +374,18 @@ fn bsp_init_uart(cpu_freq_hz: u32, baud: u32) {
     }
 }
 
+let g_esp_cap_buf: char* = NULL;
+let g_esp_cap_cap: usize = 0;
+let g_esp_cap_len: usize = 0;
+
 fn bsp_uart_putc(c: char) {
+    if g_esp_cap_buf != NULL {
+        if c != '\r' && g_esp_cap_len + 1 < g_esp_cap_cap {
+            g_esp_cap_buf[g_esp_cap_len] = c;
+            g_esp_cap_len = g_esp_cap_len + 1;
+        }
+        return;
+    }
     // Wait until TXFIFO_CNT (bits 23:16 of UART0_STATUS) has room (< 120 bytes)
     while ((mmio_read32(UART0_STATUS_ADDR) >> 16) & 0xFF) >= 120 {}
     mmio_write32(UART0_FIFO_ADDR, (u32)(u8)c);
@@ -1155,4 +1166,26 @@ fn bsp_shell_poll(sensor_q: rtos::rtos_queue_t*, latest_temp: u32,
             }
         }
     }
+}
+
+// Execute a single shell command and capture its stdout into out_buf (e.g. for remote Wi-Fi shell).
+fn bsp_shell_run_capture(cmd: char*, out_buf: char*, cap: usize) -> usize {
+    if cmd == NULL || out_buf == NULL || cap < 2 {
+        return 0;
+    }
+    let dummy_q: rtos::rtos_queue_t;
+    let dummy_buf: u32[1];
+    rtos::rtos_queue_init(&dummy_q, &dummy_buf[0], (u32)1);
+    let dummy_blink: u32 = 0;
+    let dummy_log: u32 = 0;
+    g_esp_cap_buf = out_buf;
+    g_esp_cap_cap = cap;
+    g_esp_cap_len = 0;
+    bsp_shell_exec(cmd, &dummy_q, (u32)0, &dummy_blink, &dummy_log);
+    let n: usize = g_esp_cap_len;
+    g_esp_cap_buf = NULL;
+    g_esp_cap_cap = 0;
+    g_esp_cap_len = 0;
+    out_buf[n] = '\0';
+    return n;
 }
