@@ -8,6 +8,9 @@ def PCR_SYSCLK_CONF_ADDR: u32        = 0x60096110;
 
 def TIMG0_BASE: u32                  = 0x60008000;
 def TIMG0_WDTCONFIG0_ADDR: u32       = 0x60008048;
+def TIMG0_WDTCONFIG1_ADDR: u32       = 0x6000804C;
+def TIMG0_WDTCONFIG2_ADDR: u32       = 0x60008050;
+def TIMG0_WDTFEED_ADDR: u32          = 0x60008060;
 def TIMG0_WDTWPROTECT_ADDR: u32      = 0x60008064;
 
 def LP_WDT_BASE: u32                 = 0x600B1C00;
@@ -32,11 +35,15 @@ def USB_EP1_IN_DATA_FREE: u32        = 2;
 def USB_EP1_OUT_DATA_AVAIL: u32      = 4;
 
 // 4. ESP32-C6 GPIO & IO_MUX Registers (GPIO8 = Onboard WS2812B RGB LED on ESP32-C6-Pico)
+def IO_MUX_GPIO0_ADDR: u32           = 0x60090004;
 def IO_MUX_GPIO8_ADDR: u32           = 0x60090024;
 def GPIO_OUT_ADDR: u32               = 0x60091004;
 def GPIO_OUT_W1TS_ADDR: u32          = 0x60091008;
 def GPIO_OUT_W1TC_ADDR: u32          = 0x6009100C;
 def GPIO_ENABLE_W1TS_ADDR: u32       = 0x60091024;
+def GPIO_ENABLE_W1TC_ADDR: u32       = 0x60091028;
+def GPIO_IN_ADDR: u32                = 0x6009103C;
+def GPIO_FUNC0_OUT_SEL_CFG_ADDR: u32 = 0x60091554;
 def GPIO_FUNC8_OUT_SEL_CFG_ADDR: u32 = 0x60091574;
 def LED_GPIO_PIN: u32                = 8;
 
@@ -86,6 +93,63 @@ fn bsp_disable_watchdogs() {
     mmio_write32(LP_WDT_SWD_WPROTECT_ADDR, 0x50D83AA1);
     let swd_cfg: u32 = mmio_read32(LP_WDT_SWD_CONFIG_ADDR);
     mmio_write32(LP_WDT_SWD_CONFIG_ADDR, swd_cfg | (1 << 18));
+}
+
+// Generic Hardware Watchdog (TIMG0 MWDT: ~8 s system reset timeout; call bsp_wdt_feed periodically)
+fn bsp_wdt_enable() {
+    mmio_write32(TIMG0_WDTWPROTECT_ADDR, 0x50D83AA1);
+    mmio_write32(TIMG0_WDTCONFIG0_ADDR, 0);
+    // Prescaler 40000 (40 MHz XTAL -> 1 ms/tick)
+    mmio_write32(TIMG0_WDTCONFIG1_ADDR, (u32)40000 << 16);
+    // Stage 0 timeout = 8000 ms
+    mmio_write32(TIMG0_WDTCONFIG2_ADDR, 8000);
+    // WDT_EN (bit 31) | STG0=3 system reset (bits 30:29) | SYS_RESET_LENGTH=3 (bits 18:16) | CONF_UPDATE_EN (bit 22)
+    mmio_write32(TIMG0_WDTCONFIG0_ADDR, ((u32)1 << 31) | ((u32)3 << 29) | ((u32)1 << 22) | ((u32)3 << 16));
+    mmio_write32(TIMG0_WDTFEED_ADDR, 1);
+    mmio_write32(TIMG0_WDTWPROTECT_ADDR, 0);
+}
+
+fn bsp_wdt_feed() {
+    mmio_write32(TIMG0_WDTWPROTECT_ADDR, 0x50D83AA1);
+    mmio_write32(TIMG0_WDTFEED_ADDR, 1);
+    mmio_write32(TIMG0_WDTWPROTECT_ADDR, 0);
+}
+
+// Generic GPIO API for ESP32-C6 (GPIO0..30)
+fn bsp_gpio_out_init(pin: u32, level: bool) {
+    if pin > 30 { return; }
+    // Preload output latch before enabling output driver (glitch-free boot)
+    if level {
+        mmio_write32(GPIO_OUT_W1TS_ADDR, (u32)1 << pin);
+    } else {
+        mmio_write32(GPIO_OUT_W1TC_ADDR, (u32)1 << pin);
+    }
+    // IO_MUX: MCU_SEL=1 (GPIO, bit 12) | FUN_DRV=2 (20 mA, bits 11:10)
+    mmio_write32(IO_MUX_GPIO0_ADDR + pin * 4, ((u32)1 << 12) | ((u32)2 << 10));
+    // GPIO matrix: simple GPIO output (signal 128)
+    mmio_write32(GPIO_FUNC0_OUT_SEL_CFG_ADDR + pin * 4, 128);
+    mmio_write32(GPIO_ENABLE_W1TS_ADDR, (u32)1 << pin);
+}
+
+fn bsp_gpio_in_init(pin: u32) {
+    if pin > 30 { return; }
+    mmio_write32(GPIO_ENABLE_W1TC_ADDR, (u32)1 << pin);
+    // IO_MUX: MCU_SEL=1 (GPIO) | FUN_IE (bit 9) | FUN_WPU internal pull-up (bit 8)
+    mmio_write32(IO_MUX_GPIO0_ADDR + pin * 4, ((u32)1 << 12) | ((u32)1 << 9) | ((u32)1 << 8));
+}
+
+fn bsp_gpio_write(pin: u32, level: bool) {
+    if pin > 30 { return; }
+    if level {
+        mmio_write32(GPIO_OUT_W1TS_ADDR, (u32)1 << pin);
+    } else {
+        mmio_write32(GPIO_OUT_W1TC_ADDR, (u32)1 << pin);
+    }
+}
+
+fn bsp_gpio_read(pin: u32) -> bool {
+    if pin > 30 { return false; }
+    return ((mmio_read32(GPIO_IN_ADDR) >> pin) & 1) != 0;
 }
 
 // Exported for arch/riscv/rv32/context.s (call bsp_ack_mtimer)
@@ -391,6 +455,47 @@ fn bsp_streq(a: char*, b: char*) -> bool {
     return a[i] == '\0' && b[i] == '\0';
 }
 
+fn bsp_starts_with(s: char*, prefix: char*) -> bool {
+    let i: u32 = 0;
+    while prefix[i] != '\0' {
+        if s[i] == '\0' || bsp_tolower(s[i]) != bsp_tolower(prefix[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn bsp_copy_token(s: char*, dst: char*, cap: u32) -> u32 {
+    let i: u32 = 0;
+    while s[i] == ' ' || s[i] == '\t' { i = i + 1; }
+    let o: u32 = 0;
+    while s[i] != '\0' && s[i] != ' ' && s[i] != '\t' && o + 1 < cap {
+        dst[o] = s[i];
+        o = o + 1;
+        i = i + 1;
+    }
+    if cap > 0 { dst[o] = '\0'; }
+    return o;
+}
+
+fn bsp_skip_token(s: char*) -> char* {
+    let i: u32 = 0;
+    while s[i] == ' ' || s[i] == '\t' { i = i + 1; }
+    while s[i] != '\0' && s[i] != ' ' && s[i] != '\t' { i = i + 1; }
+    while s[i] == ' ' || s[i] == '\t' { i = i + 1; }
+    return &s[i];
+}
+
+raw {
+typedef bool (*bsp_shell_app_cb_t)(const char *cmd);
+static bsp_shell_app_cb_t s_c6_shell_app_cb = 0;
+void bsp_register_shell_cmd(bsp_shell_app_cb_t cb) { s_c6_shell_app_cb = cb; }
+static bool bsp_try_app_cmd(const char *cmd) {
+    return s_c6_shell_app_cb ? s_c6_shell_app_cb(cmd) : false;
+}
+}
+
 fn bsp_shell_prompt() {
     bsp_uart_puts("zensh> ");
 }
@@ -583,9 +688,13 @@ fn bsp_shell_exec(raw_cmd: char*, sensor_q: rtos::rtos_queue_t*,
     } else if bsp_try_wifi_cmd(cmd) {
         // Handled by ESP32-C6 Wi-Fi module (bsp/esp32c6/wifi.zc)
     } else {
-        bsp_uart_puts("Unknown command: '");
-        bsp_uart_puts(cmd);
-        bsp_uart_puts("'. Type 'help' for available commands.\n");
+        let app_ok: bool = false;
+        raw { app_ok = bsp_try_app_cmd(cmd); }
+        if !app_ok {
+            bsp_uart_puts("Unknown command: '");
+            bsp_uart_puts(cmd);
+            bsp_uart_puts("'. Type 'help' for available commands.\n");
+        }
     }
 }
 
