@@ -143,6 +143,9 @@ IRAM_FN int32_t bsp_ota_commit_and_reboot(uint32_t image_size) {
         return -1;
     }
     (void)flash_irq_disable();
+    // Disable TIMG0 hardware WDT so a ~750 KB+ Slot B -> Slot A copy (~9-15 s) cannot be interrupted mid-flash!
+    *(volatile uint32_t *)0x60008064UL = 0x50D83AA1UL;
+    *(volatile uint32_t *)0x60008048UL = 0UL;
     (void)Cache_Suspend_ICache();
     flash_ensure_config_iram();
 

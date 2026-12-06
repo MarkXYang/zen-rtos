@@ -185,6 +185,11 @@ fn bsp_ws2812_write_grb(grb: u32) {
     let mstatus: u32 = 0;
     raw { __asm volatile ("csrrci %0, mstatus, 0x8" : "=r"(mstatus) : : "memory"); }
 
+    // Ensure CLINT MTIME counter is running so busy-wait loops never stall
+    if (mmio_read32(CLINT_MTIMECTL_ADDR) & 1) == 0 {
+        mmio_write32(CLINT_MTIMECTL_ADDR, mmio_read32(CLINT_MTIMECTL_ADDR) | 1);
+    }
+
     // Ensure GPIO8 is low for >100 us before frame
     mmio_write32(GPIO_OUT_W1TC_ADDR, pin_mask);
     let t_rst: u32 = mmio_read32(CLINT_MTIME_LO_ADDR);
