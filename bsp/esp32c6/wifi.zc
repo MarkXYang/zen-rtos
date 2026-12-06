@@ -2965,6 +2965,10 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
         cmd_ifconfig(cmd);
         return true;
     }
+    if wifi_starts_with(cmd, "net") && cmd[3] == '\0' {
+        cmd_ifconfig("ifconfig");
+        return true;
+    }
     if wifi_starts_with(cmd, "arp") && (cmd[3] == '\0' || cmd[3] == ' ') {
         cmd_arp(cmd);
         return true;
