@@ -63,6 +63,8 @@ extern fn zen_httpd_get_ws_count() -> u32;
 
 extern fn zen_mdns_set_hostname(name: char*);
 extern fn zen_mdns_get_hostname() -> char*;
+extern fn zen_kv_set(key: char*, val: u8*, len: u16) -> i32;
+extern fn zen_kv_get(key: char*, out: u8*, cap: u16) -> i32;
 extern fn zen_mdns_announce() -> i32;
 extern fn zen_mdns_get_rx_queries() -> u32;
 extern fn zen_mdns_get_tx_responses() -> u32;
@@ -199,6 +201,45 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             }
             return true;
         }
+        if bsp_starts_with(cmd, "wifi save ") {
+            let ssid: char[33];
+            if bsp_copy_token(&cmd[10], &ssid[0], 33) == 0 {
+                bsp_uart_puts("Usage: wifi save <ssid> [pass]\n");
+                return true;
+            }
+            let pass: char* = bsp_skip_token(&cmd[10]);
+            let slen: u16 = 0;
+            while ssid[slen] != '\0' && slen < (u16)32 { slen = slen + (u16)1; }
+            let plen: u16 = 0;
+            while pass[plen] != '\0' && plen < (u16)64 { plen = plen + (u16)1; }
+            let _s1: i32 = zen_kv_set("wifi_ssid", (u8*)&ssid[0], slen);
+            let _s2: i32 = zen_kv_set("wifi_pass", (u8*)pass, plen);
+            bsp_uart_puts("[wifi] Saved credentials to ZenKV NVS. Run 'wifi connect' to connect.\n");
+            return true;
+        }
+        if bsp_starts_with(cmd, "wifi connect") && cmd[12] == '\0' {
+            let ssid: char[34];
+            let pass: char[66];
+            let sn: i32 = zen_kv_get("wifi_ssid", (u8*)&ssid[0], (u16)32);
+            if sn <= 0 {
+                bsp_uart_puts("[wifi] No saved SSID in ZenKV. Use 'wifi save <ssid> <pass>' or 'wifi connect <ssid> <pass>'.\n");
+                return true;
+            }
+            ssid[sn] = '\0';
+            let pn: i32 = zen_kv_get("wifi_pass", (u8*)&pass[0], (u16)64);
+            if pn < 0 { pn = 0; }
+            pass[pn] = '\0';
+            bsp_uart_puts("[wifi] Connecting to saved AP '");
+            bsp_uart_puts(&ssid[0]);
+            bsp_uart_puts("'...\n");
+            let rc: i32 = wifi_drv_connect(&ssid[0], &pass[0]);
+            if rc != 0 {
+                bsp_uart_puts("[wifi] Connect failed (err=");
+                bsp_put_i32(rc);
+                bsp_uart_puts(")\n");
+            }
+            return true;
+        }
         if bsp_starts_with(cmd, "wifi disconnect") {
             let _rc: i32 = wifi_drv_disconnect();
             bsp_uart_puts("[wifi] Disconnected.\n");
@@ -247,11 +288,12 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             }
             return true;
         }
-        bsp_uart_puts("Usage: wifi [mac | init | scan | connect <ssid> [pass] | status | disconnect]\n");
+        bsp_uart_puts("Usage: wifi [mac | init | scan | save <ssid> [pass] | connect [<ssid> [pass]] | status | disconnect]\n");
         return true;
     }
 
-    if bsp_starts_with(cmd, "net") && (cmd[3] == '\0' || cmd[3] == ' ') {
+    if (bsp_starts_with(cmd, "net") && (cmd[3] == '\0' || cmd[3] == ' ')) ||
+       (bsp_starts_with(cmd, "ifconfig") && (cmd[8] == '\0' || cmd[8] == ' ')) {
         bsp_uart_puts("[net] DHCP : ");
         if zen_net_is_up() {
             bsp_uart_puts("BOUND\n");
@@ -265,9 +307,10 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
         return true;
     }
 
-    if bsp_starts_with(cmd, "dns ") {
+    if bsp_starts_with(cmd, "dns ") || bsp_starts_with(cmd, "nslookup ") {
         let host: char[64];
-        if bsp_copy_token(&cmd[4], &host[0], 64) == 0 {
+        let arg: char* = bsp_skip_token(cmd);
+        if bsp_copy_token(arg, &host[0], 64) == 0 {
             bsp_uart_puts("Usage: dns <hostname>\n");
             return true;
         }
@@ -568,9 +611,10 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
     }
 
     if bsp_starts_with(cmd, "mdns") && (cmd[4] == '\0' || cmd[4] == ' ') {
-        if bsp_starts_with(cmd, "mdns name ") {
+        if bsp_starts_with(cmd, "mdns name ") || bsp_starts_with(cmd, "mdns hostname ") {
             let name: char[32];
-            if bsp_copy_token(&cmd[10], &name[0], 32) > 0 {
+            let arg: char* = bsp_skip_token(bsp_skip_token(cmd));
+            if bsp_copy_token(arg, &name[0], 32) > 0 {
                 zen_mdns_set_hostname(&name[0]);
                 let _rc: i32 = zen_mdns_announce();
                 bsp_uart_puts("[mdns] Hostname set to ");

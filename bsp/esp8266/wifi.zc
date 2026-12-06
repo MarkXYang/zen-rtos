@@ -181,6 +181,14 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             wifi_cmd_status();
             return true;
         }
+        if bsp_starts_with(cmd, "wifi mac") {
+            let mac: u8[6];
+            bsp_wifi_get_mac(&mac[0]);
+            bsp_uart_puts("[wifi] MAC: ");
+            bsp_put_hex_bytes(&mac[0], 6);
+            bsp_uart_puts("\n");
+            return true;
+        }
         if bsp_starts_with(cmd, "wifi init") {
             let rc: i32 = bsp_wifi_init();
             if rc == 0 {
@@ -304,15 +312,17 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             bsp_uart_puts("[wifi] Disconnected.\n");
             return true;
         }
-        bsp_uart_puts("Usage: wifi [init | status | scan | connect [<ssid> [pass]] | save <ssid> [pass] | disconnect]\n");
+        bsp_uart_puts("Usage: wifi [mac | init | status | scan | connect [<ssid> [pass]] | save <ssid> [pass] | disconnect]\n");
         return true;
     }
 
-    if bsp_starts_with(cmd, "sntp") && (cmd[4] == '\0' || cmd[4] == ' ') {
+    if (bsp_starts_with(cmd, "sntp") && (cmd[4] == '\0' || cmd[4] == ' ')) ||
+       (bsp_starts_with(cmd, "ntp") && (cmd[3] == '\0' || cmd[3] == ' ')) {
         let ip: u32 = 0;
-        if cmd[4] == ' ' {
+        let arg: char* = bsp_skip_token(cmd);
+        if arg[0] != '\0' {
             let host: char[48];
-            if bsp_copy_token(&cmd[5], &host[0], 48) > 0 {
+            if bsp_copy_token(arg, &host[0], 48) > 0 {
                 if !zen_ip4_parse(&host[0], &ip) {
                     (void)zen_dns_resolve(&host[0], &ip, 3000);
                 }
@@ -336,15 +346,17 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
         return true;
     }
 
-    if bsp_starts_with(cmd, "net") && (cmd[3] == '\0' || cmd[3] == ' ') {
-        if bsp_starts_with(cmd, "net dhcp") {
+    if (bsp_starts_with(cmd, "net") && (cmd[3] == '\0' || cmd[3] == ' ')) ||
+       (bsp_starts_with(cmd, "ifconfig") && (cmd[8] == '\0' || cmd[8] == ' ')) {
+        let sub: char* = bsp_skip_token(cmd);
+        if bsp_starts_with(sub, "dhcp") {
             zen_net_dhcp_start();
             bsp_uart_puts("[net] Restarted DHCP discovery.\n");
             return true;
         }
-        if bsp_starts_with(cmd, "net arp ") {
+        if bsp_starts_with(sub, "arp ") {
             let ip: u32 = 0;
-            if zen_ip4_parse(&cmd[8], &ip) {
+            if zen_ip4_parse(&sub[4], &ip) {
                 zen_net_arp_probe(ip);
                 bsp_uart_puts("[net] Sent ARP probe.\n");
             } else {
@@ -352,8 +364,8 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             }
             return true;
         }
-        if bsp_starts_with(cmd, "net static ") {
-            let p1: char* = &cmd[11];
+        if bsp_starts_with(sub, "static ") {
+            let p1: char* = &sub[7];
             let ip: u32 = 0;
             let mask: u32 = 0;
             let gw: u32 = 0;
@@ -405,9 +417,10 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
         return true;
     }
 
-    if bsp_starts_with(cmd, "dns ") {
+    if bsp_starts_with(cmd, "dns ") || bsp_starts_with(cmd, "nslookup ") {
         let host: char[64];
-        if bsp_copy_token(&cmd[4], &host[0], 64) == 0 {
+        let arg: char* = bsp_skip_token(cmd);
+        if bsp_copy_token(arg, &host[0], 64) == 0 {
             bsp_uart_puts("Usage: dns <hostname>\n");
             return true;
         }
@@ -620,9 +633,10 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
     }
 
     if bsp_starts_with(cmd, "mdns") && (cmd[4] == '\0' || cmd[4] == ' ') {
-        if bsp_starts_with(cmd, "mdns name ") {
+        if bsp_starts_with(cmd, "mdns name ") || bsp_starts_with(cmd, "mdns hostname ") {
             let name: char[32];
-            if bsp_copy_token(&cmd[10], &name[0], 32) > 0 {
+            let arg: char* = bsp_skip_token(bsp_skip_token(cmd));
+            if bsp_copy_token(arg, &name[0], 32) > 0 {
                 zen_mdns_set_hostname(&name[0]);
                 let _rc: i32 = zen_mdns_announce();
                 bsp_uart_puts("[mdns] Hostname set to ");

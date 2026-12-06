@@ -595,8 +595,9 @@ fn cmd_nslookup(cmd: char*) {
         return;
     }
     let host: char[64];
-    if wifi_copy_token(&cmd[9], &host[0], 64) == 0 {
-        bsp_uart_puts("Usage: nslookup <domain>\n");
+    let arg: char* = wifi_skip_token(cmd);
+    if wifi_copy_token(arg, &host[0], 64) == 0 {
+        bsp_uart_puts("Usage: dns <domain>\n");
         return;
     }
     bsp_uart_puts("Server:  ");
@@ -625,7 +626,8 @@ fn cmd_ntp(cmd: char*) {
         return;
     }
     let host: char[64];
-    if cmd[3] == ' ' && wifi_copy_token(&cmd[4], &host[0], 64) > 0 {
+    let arg: char* = wifi_skip_token(cmd);
+    if arg[0] != '\0' && wifi_copy_token(arg, &host[0], 64) > 0 {
         // User-specified NTP server
     } else {
         let def_srv: char* = "pool.ntp.org";
@@ -1546,10 +1548,11 @@ fn cmd_mdns(cmd: char*) {
         }
         return;
     }
-    if wifi_starts_with(cmd, "mdns hostname ") {
+    if wifi_starts_with(cmd, "mdns hostname ") || wifi_starts_with(cmd, "mdns name ") {
         let name: char[32];
-        if wifi_copy_token(&cmd[14], &name[0], 32) == 0 {
-            bsp_uart_puts("Usage: mdns hostname <name>\n");
+        let arg: char* = wifi_skip_token(wifi_skip_token(cmd));
+        if wifi_copy_token(arg, &name[0], 32) == 0 {
+            bsp_uart_puts("Usage: mdns name <name>\n");
             return;
         }
         zen_mdns_set_hostname(&name[0]);
@@ -2977,11 +2980,12 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
         cmd_netstat();
         return true;
     }
-    if wifi_starts_with(cmd, "nslookup ") {
+    if wifi_starts_with(cmd, "nslookup ") || wifi_starts_with(cmd, "dns ") {
         cmd_nslookup(cmd);
         return true;
     }
-    if wifi_starts_with(cmd, "ntp") && (cmd[3] == '\0' || cmd[3] == ' ') {
+    if (wifi_starts_with(cmd, "ntp") && (cmd[3] == '\0' || cmd[3] == ' ')) ||
+       (wifi_starts_with(cmd, "sntp") && (cmd[4] == '\0' || cmd[4] == ' ')) {
         cmd_ntp(cmd);
         return true;
     }
@@ -3011,6 +3015,10 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
 
     if wifi_starts_with(cmd, "wifi mac") {
         wifi_print_mac();
+    } else if wifi_starts_with(cmd, "wifi init") {
+        let rc: i32 = wifi_drv_init();
+        if rc == 0 { bsp_uart_puts("[wifi] Driver initialized.\n"); }
+        else { bsp_uart_puts("[wifi] Init failed.\n"); }
     } else if wifi_starts_with(cmd, "wifi rssi") {
         wifi_print_rssi();
     } else if wifi_starts_with(cmd, "wifi autoreconnect") {
