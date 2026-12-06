@@ -255,27 +255,27 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             while pass[plen] != '\0' && plen < (u16)64 { plen = plen + (u16)1; }
             (void)zen_kv_set("wifi_ssid", (u8*)&ssid[0], slen);
             (void)zen_kv_set("wifi_pass", (u8*)pass, plen);
-            bsp_uart_puts("[wifi] Saved credentials to ZenKV NVS. Run 'wifi join' to connect.\n");
+            bsp_uart_puts("[wifi] Saved credentials to ZenKV NVS. Run 'wifi connect' to connect.\n");
             return true;
         }
-        if bsp_starts_with(cmd, "wifi join") {
+        if (bsp_starts_with(cmd, "wifi connect") && cmd[12] == '\0') || bsp_starts_with(cmd, "wifi join") {
             let ssid: char[34];
             let pass: char[66];
             let sn: i32 = zen_kv_get("wifi_ssid", (u8*)&ssid[0], (u16)32);
             if sn <= 0 {
-                bsp_uart_puts("[wifi] No saved SSID in ZenKV. Use 'wifi save <ssid> <pass>'.\n");
+                bsp_uart_puts("[wifi] No saved SSID in ZenKV. Use 'wifi save <ssid> <pass>' or 'wifi connect <ssid> <pass>'.\n");
                 return true;
             }
             ssid[sn] = '\0';
             let pn: i32 = zen_kv_get("wifi_pass", (u8*)&pass[0], (u16)64);
             if pn < 0 { pn = 0; }
             pass[pn] = '\0';
-            bsp_uart_puts("[wifi] Joining saved AP '");
+            bsp_uart_puts("[wifi] Connecting to saved AP '");
             bsp_uart_puts(&ssid[0]);
             bsp_uart_puts("'...\n");
             let rc: i32 = bsp_wifi_connect(&ssid[0], &pass[0]);
             if rc != 0 {
-                bsp_uart_puts("[wifi] Join failed (err=");
+                bsp_uart_puts("[wifi] Connect failed (err=");
                 bsp_put_i32(rc);
                 bsp_uart_puts(")\n");
             }
@@ -304,7 +304,7 @@ fn bsp_wifi_shell_cmd(cmd: char*) -> bool {
             bsp_uart_puts("[wifi] Disconnected.\n");
             return true;
         }
-        bsp_uart_puts("Usage: wifi [init | status | scan | connect <ssid> [pass] | save <ssid> [pass] | join | disconnect]\n");
+        bsp_uart_puts("Usage: wifi [init | status | scan | connect [<ssid> [pass]] | save <ssid> [pass] | disconnect]\n");
         return true;
     }
 
